@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DLsite 最优买法 + 史低
 // @namespace    https://github.com/jiangdaolia/dlsite-best-deal
-// @version      0.7.4
+// @version      0.7.5
 // @description  在 DLsite 页面显示平台现价与史低、比较语言版本，并按官方优惠券提供分单建议
 // @author       Syoius & Cassandra-fox; coupon insights maintained by jiangdaolia; purchasing improvements by Reyanna0o0
 // @license      MIT
@@ -31,7 +31,7 @@
   // derived from Cassandra-fox/dlTracker. See README and LICENSE for details.
 
   const APP_NAME = "DL Price Tracker";
-  const APP_VERSION = "0.7.4";
+  const APP_VERSION = "0.7.5";
   const saleHistoryRequests = new Map();
   const SALE_HISTORY_NOT_FOUND_TTL_MS = 10 * 60 * 1000;
 
@@ -116,6 +116,10 @@
   const MAX_PRODUCT_METADATA_BATCH = 100;
   const MAX_PRODUCT_METADATA_ENTRIES = 2000;
   const RELEASE_NOTES = {
+    "0.7.5": [
+      "恢复原版橙色史低框：官网现价达到或低于已记录史低时变橙，涨价后恢复绿色，桌面和手机一致",
+      "颜色使用官网现价判断，不受 DLwatcher 旧现价或优惠券影响；来源标签保留原有显示",
+    ],
     "0.7.4": [
       "排序改用官网当前平台折扣与现价，不混入历史折扣、优惠券或凑单价，旧排序设置自动适配",
       "修复划线原价被当成现价；史低优先以官网现价判断，快速切换开关不再被较早计算覆盖",
