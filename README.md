@@ -4,7 +4,7 @@
 
 价格、语言比较与分单购买优化由 [Reyanna0o0](https://github.com/Reyanna0o0) 贡献；提交记录保留贡献者署名。
 
-## v0.7.3 开发版
+## v0.7.4 开发版
 
 本次变更尚未发布 Release。测试安装请使用当前分支的 [主脚本](userscript/dl-price-tracker.user.js)（Raw / 下载后交给 Tampermonkey、Violentmonkey 或兼容用户脚本的浏览器安装）。
 
