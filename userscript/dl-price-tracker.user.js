@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DLsite 最优买法 + 史低
 // @namespace    https://github.com/jiangdaolia/dlsite-best-deal
-// @version      0.7.5
+// @version      0.7.6
 // @description  在 DLsite 页面显示平台现价与史低、比较语言版本，并按官方优惠券提供分单建议
 // @author       Syoius & Cassandra-fox; coupon insights maintained by jiangdaolia; purchasing improvements by Reyanna0o0
 // @license      MIT
@@ -33,7 +33,7 @@
   // derived from Cassandra-fox/dlTracker. See README and LICENSE for details.
 
   const APP_NAME = "DL Price Tracker";
-  const APP_VERSION = "0.7.5";
+  const APP_VERSION = "0.7.6";
   const saleHistoryRequests = new Map();
   const SALE_HISTORY_NOT_FOUND_TTL_MS = 10 * 60 * 1000;
 
@@ -118,6 +118,10 @@
   const MAX_PRODUCT_METADATA_BATCH = 100;
   const MAX_PRODUCT_METADATA_ENTRIES = 2000;
   const RELEASE_NOTES = {
+    "0.7.6": [
+      "修复 Safari Userscripts 请求接口兼容：同时支持 GM_xmlhttpRequest 与 GM.xmlHttpRequest，并明确 content 注入环境",
+      "史低请求失败与未收录分别提示；保留最近30天的有效历史缓存用于故障回退，不再把失败时间当作成功刷新",
+    ],
     "0.7.5": [
       "恢复原版橙色史低框：官网现价达到或低于已记录史低时变橙，涨价后恢复绿色，桌面和手机一致",
       "颜色使用官网现价判断，不受 DLwatcher 旧现价或优惠券影响；来源标签保留原有显示",
