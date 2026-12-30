@@ -161,10 +161,11 @@ test("折扣上限不同的百分比券不会被错误合并", () => {
   assert.equal(groups.length, 2);
 });
 
-test("三件 60% 与一张 50% 券按乘法叠加为 80% OFF", () => {
+test("官方券明确说明活动可叠加才计算三件60%加50%券", () => {
   const [coupon] = groupDealCoupons([{
     coupon_id: "ID-50",
     coupon_name: "三部 50%",
+    info: "セット割と併用可能",
     discount_type: "rate",
     discount: 50,
     condition_type: "id_all",
@@ -190,7 +191,7 @@ test("三件 60% 与一张 50% 券按乘法叠加为 80% OFF", () => {
   assert.equal(options[0].countShortfall, 3);
 });
 
-test("三件 60% 与 1200-400 的理论值约为 73%", () => {
+test("未凑满的1200-400不伪装成活动价上的33%折扣", () => {
   const groups = groupDealCoupons([paymentCoupon(1)], now);
   const product = {
     id: "RJ123456",
@@ -203,8 +204,11 @@ test("三件 60% 与 1200-400 的理论值约为 73%", () => {
     price: 800,
   }]);
   const best = calculateBestReach(product, options, { discountRate: 60 });
-  assert.ok(Math.abs(best.totalRate - 73.3333333333) < 0.001);
-  assert.equal(best.fixedOrderApproximation, true);
+  assert.equal(best.totalRate, 60);
+  assert.equal(best.fixedOrderApproximation, false);
+  assert.equal(best.price, 400);
+  assert.equal(best.singlePrice, 700);
+  assert.equal(best.requiresSpend, 500);
   assert.equal(options[0].spendShortfall, 400);
 });
 
@@ -219,7 +223,7 @@ test("RJ01437715 的平台30OFF与券33OFF叠加后约为155日元", () => {
   }], null);
 
   assert.ok(Math.abs(reach.saleRate - 30) < 0.001);
-  assert.ok(Math.abs(reach.totalRate - 53.1) < 0.001);
+  assert.ok(Math.abs(reach.totalRate - (1 - 155 / 330) * 100) < 0.001);
   assert.equal(calculateHypotheticalPrice(product, reach), 155);
 });
 
@@ -296,23 +300,27 @@ test("同一平台活动24小时内不重复读取且到期后立即停用", () 
   assert.match(source, /cacheUntil: fetchedAt \+ BULK_RULE_REFRESH_INTERVAL_MS/);
 });
 
-test("两种新排序都在主字段相同时优先当前史低", () => {
+test("史低优先为独立开关，关闭后按所选字段稳定排序", () => {
   const entries = [
-    { id: "A", isNewLowest: false, reachRank: 80, hypotheticalPrice: 300, order: 0 },
-    { id: "B", isNewLowest: true, reachRank: 60, hypotheticalPrice: 200, order: 1 },
-    { id: "C", isNewLowest: true, reachRank: 80, hypotheticalPrice: 400, order: 2 },
+    { id: "A", isNewLowest: false, platformDiscountRate: 80, currentPrice: 300, order: 0 },
+    { id: "B", isNewLowest: true, platformDiscountRate: 60, currentPrice: 200, order: 1 },
+    { id: "C", isNewLowest: true, platformDiscountRate: 80, currentPrice: 400, order: 2 },
   ];
   assert.deepEqual(
-    entries.toSorted((a, b) => compareDealSortEntries(a, b, "reach")).map((x) => x.id),
-    ["C", "A", "B"],
+    entries.toSorted((a, b) => compareDealSortEntries(a, b, "discount")).map((x) => x.id),
+    ["A", "C", "B"],
   );
   assert.deepEqual(
     entries.toSorted((a, b) => compareDealSortEntries(a, b, "price")).map((x) => x.id),
     ["B", "A", "C"],
   );
+  assert.deepEqual(
+    entries.toSorted((a, b) => compareDealSortEntries(a, b, "discount", true)).map((x) => x.id),
+    ["C", "B", "A"],
+  );
 });
 
-test("低价优先使用本次可到后的假设价格", () => {
+test("购买建议保留本次可到价格计算，平台排序不使用此价格", () => {
   assert.equal(
     calculateHypotheticalPrice({ officialPrice: 1000 }, { totalRate: 80 }),
     200,
@@ -547,11 +555,28 @@ test("定额型活动按「3件999円」解析，而不是当成无折扣", () =
   assert.equal(rule.discountRate, 0);
   assert.equal(rule.minCount, 3);
   assert.equal(bulkRuleLabel(rule), "3件999円");
-  const now = new Date();
-  const expected = [0, 1].map((offset) => Date.UTC(
-    now.getFullYear() + offset, 9, 29, 13 - 9, 59, 0,
-  )).find((value) => value >= Date.now() - 24 * 60 * 60 * 1000);
-  assert.equal(rule.expiresAt, expected);
+  const japanYear = new Date(Date.now() + 9 * 3600000).getUTCFullYear();
+  assert.equal(rule.expiresAt, Date.UTC(japanYear, 9, 29, 4, 59));
+});
+
+test("合购时间只读本活动，支持多语言嵌套日期，过期日期不自动延长一年", () => {
+  const html = "<h3 class='cp_date'><b>2023/11/05</b> 13:59 (JST) 截止</h3>";
+  assert.equal(campaignEndFromHtml(html,{products:[{discount_end_date:"2099-12-31 23:59:00"}]}),
+    Date.UTC(2023,10,5,4,59));
+  assert.equal(campaignEndFromHtml("",{bulkbuy_end:"2099-01-01 10:00:00"}),Date.UTC(2099,0,1,1));
+  assert.equal(campaignEndFromHtml("截止 2027/02/30 13:59"),null);
+  assert.equal(campaignEndFromHtml("截止 2027/02/28 13:59"),Date.UTC(2027,1,28,4,59));
+  assert.equal(campaignPageIsClosed(RATE_CAMPAIGN_HTML+"<div>他作品 販売終了</div>"),false);
+});
+
+test("多段活动配置依编号匹配，不能猜门槛或借用侧栏折扣", () => {
+  const other=`<script>window['old_product'] = {"per_item":2,"discount_rate":90,"bulkbuy_key":"other"};</script>`;
+  const match=other+RATE_CAMPAIGN_HTML.replace('"per_item":3','"per_items":3');
+  assert.equal(bulkRuleFromHtml(match,"demo-rate").discountRate,30);
+  assert.equal(bulkRuleFromHtml(match,"missing"),null);
+  assert.equal(bulkRuleFromHtml(`<link rel="canonical" href="/girls/campaign/bulkbuy/=/key/other/">`+match,"demo-rate"),null);
+  const unknown=`<script>window['x_product'] = {"discount_rate":20,"bulkbuy_key":"K"};</script>`;
+  assert.equal(bulkRuleFromHtml(unknown+"<div>3件商品 80%OFF</div>","K"),null);
 });
 
 test("比例型活动解析保持不变", () => {
@@ -591,6 +616,7 @@ test("定额型活动单件理论价取 999/3，券在平台价之上继续叠�
   assert.equal(calculateHypotheticalPrice(product, best), 333);
   const withCoupon = calculateBestReach(product, [{
     groupKey: "C1",
+    bulkStackable: true,
     discountType: "percent",
     discount: 50,
     minSpend: 0,
