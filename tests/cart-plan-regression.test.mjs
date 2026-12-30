@@ -26,6 +26,7 @@ ${fn("plannerItemsFromProducts")}
 ${fn("plannerCouponsFromDeals")}
 ${fn("pruneDominatedPlannerCoupons")}
 ${fn("calculateCartPlans")}
+${fn("selectedCartCouponPreview")}
 ${fn("couponIsCurrent")}
 ${fn("platformSubtotalWithBulkRules")}
 ${fn("compareRecommendationOrder")}
@@ -37,7 +38,6 @@ ${fn("recommendationCouponEligibility")}
 ${fn("targetRecommendationOffers")}
 ${fn("recommendationCandidateMatchesOffer")}
 ${fn("recommendationRuleForProduct")}
-${fn("recommendationCouponRateAtPrice")}
 ${fn("recommendationCandidatePricing")}
 ${fn("sortRecommendationCandidates")}
 ${fn("safeNumber")}
@@ -49,7 +49,8 @@ ${fn("productsWithRecommendationQuote")}
 ${fn("recommendationFinalPriceMap")}
 ${fn("buildBundleRecommendations")}
 globalThis.api = {calculateBestReach, calculateHypotheticalPrice, isSingleBuyOptimal,
-  calculateCartPlans, optimizeDealPlan, groupDealCoupons, buildDealCouponOptions,
+  calculateCartPlans, optimizeDealPlan, groupDealCoupons, buildDealCouponOptions, recommendationFinalPriceMap,
+  selectedCartCouponPreview, recommendationCandidatePricing,
   buildBundleRecommendations, normalizeDealCoupon, couponMatchesDealProduct, normalizedMetadataProduct};
 `, sandbox);
 const api = sandbox.api;
@@ -57,6 +58,146 @@ const coupon = (overrides = {}) => ({id:"C", name:"测试券", conditionType:"al
   discountType:"percent", discount:20, minCount:1, minSpend:0, maxDiscount:0,
   instances:1, ...overrides});
 const product = (id, price = 1000, overrides = {}) => ({id, price, officialPrice:price, ...overrides});
+
+// 官网购物车的两份报价，商品编号已替换。首尾价格相同，只有第一件在券的适用范围内。
+const sampleCart = [396,198,1386,1584,770,396].map((price, i) =>
+  product(`RJ10000${i+1}`, price, {officialPrice:i === 4 ? 1540 : 1980}));
+const translated = {
+  coupon_id:"translations", coupon_name:"可用于翻译作品的30%OFF优惠券！【满3部可用】",
+  discount_type:"rate", discount:30, condition_type:"id_all",
+  conditions:{product_all:sampleCart.slice(0,5).map(p=>p.id),post_condition:{count:3,price:1}},
+};
+
+test("五件按平台现价逐件舍去券优惠的小数，4334 减 1298 应付 3036", async () => {
+  sandbox.rules = new Map();
+  const five = sampleCart.slice(0,5);
+  const result = await api.calculateCartPlans(five,api.groupDealCoupons([translated]));
+  assert.equal(result.singleQuote.subtotal,4334);
+  assert.equal(result.singleQuote.total,3036);
+  assert.equal(result.currentBestTotal,3036);
+  assert.equal(result.singleQuote.discount,1298);
+  assert.deepEqual(Array.from(api.recommendationFinalPriceMap(result).values()),[278,139,971,1109,539]);
+});
+
+test("第六件同价但不享翻译券，六件 4730 合单应付 3432，拆单不再虚报节省", async () => {
+  sandbox.rules = new Map();
+  const coupons = api.groupDealCoupons([translated]);
+  const result = await api.calculateCartPlans(sampleCart,coupons);
+  assert.equal(result.singleQuote.total,3432);
+  assert.equal(result.singleQuote.discount,1298);
+  assert.equal(result.currentBestTotal,3432);
+  assert.equal(result.currentPlan.orders.length,1);
+  assert.equal(result.orderPlans.length,1);
+  assert.equal(result.splitPlan,null);
+  assert.deepEqual(Array.from(result.singleQuote.targetIds),translated.conditions.product_all);
+  const prices = api.recommendationFinalPriceMap(result);
+  assert.equal(prices.get("RJ100001"),278);
+  assert.equal(prices.get("RJ100006"),396);
+  const [option] = api.buildDealCouponOptions(coupons,sampleCart[0],sampleCart);
+  assert.equal(option.ready,true);
+  assert.equal(option.eligibleCartCount,5);
+  assert.equal(option.incompatibleCount,1);
+  assert.equal(api.buildDealCouponOptions(coupons,sampleCart[5],sampleCart).length,0);
+});
+
+test("混购时仅适用作品能凑件数，另外一张券确实更省时才分单", async () => {
+  sandbox.rules = new Map();
+  const three = [sampleCart[0],sampleCart[1],sampleCart[5]];
+  const coupons = api.groupDealCoupons([translated]);
+  const [option] = api.buildDealCouponOptions(coupons,three[0],three);
+  assert.equal(option.countShortfall,1);
+  assert.equal(option.ready,false);
+  assert.equal((await api.calculateCartPlans(three,coupons)).currentBestTotal,990);
+  const labelOnly=api.groupDealCoupons([{...translated,conditions:{product_all:translated.conditions.product_all}}]);
+  assert.equal(labelOnly[0].minCount,3);
+  assert.equal((await api.calculateCartPlans(three,labelOnly)).currentBestTotal,990);
+  const other = {coupon_id:"extra",coupon_name:"另一张券",discount_type:"rate",discount:15,
+    condition_type:"id_all",conditions:{product_all:[sampleCart[5].id]}};
+  const result = await api.calculateCartPlans(sampleCart,api.groupDealCoupons([translated,other]));
+  assert.equal(result.singleQuote.total,3432);
+  assert.equal(result.currentBestTotal,3373);
+  assert.deepEqual(Array.from(result.currentPlan.orders,o=>o.total).sort((a,b)=>a-b),[337,3036]);
+  assert.equal(result.orderPlans.length,2);
+});
+
+test("券名相似或范围相同不能共用混购资格，明确的全单限制优先", async () => {
+  sandbox.rules = new Map();
+  const strict = {...translated,coupon_id:"strict",coupon_name:"指定作品30%OFF优惠券！【满3部可用】"};
+  const restricted = {...translated,condition_info:"订单内全部作品必须符合使用条件"};
+  for (const raw of [strict,restricted,{...translated,discount:20}]) {
+    const [group] = api.groupDealCoupons([raw]);
+    const result = await api.calculateCartPlans(sampleCart,[group]);
+    assert.equal(result.singleQuote.total,4730);
+    assert.equal(api.buildDealCouponOptions([group],sampleCart[0],sampleCart)[0].ready,false);
+  }
+  assert.equal(api.groupDealCoupons([translated,strict]).length,2);
+  assert.ok(api.groupDealCoupons([translated,restricted])[0].ruleIssues.length);
+});
+
+test("其他券仅在整车官方试算与逐件报价完全一致时允许本次合单，不影响子集", async () => {
+  sandbox.rules = new Map();
+  const raw = {...translated,coupon_name:"本月指定作品30%OFF！【满3部可用】"};
+  const groups=api.groupDealCoupons([raw]);
+  const text=`小计（6作）\n4,730 JPY 11,440 JPY\n有可以使用的优惠券\n${raw.coupon_name}\n使用优惠券时\n3,432 JPY`;
+  const read=(innerText,active=sampleCart,products=sampleCart,coupons=groups)=>
+    api.selectedCartCouponPreview({body:{innerText}},active,products,coupons);
+  const preview=read(text,sampleCart.slice().reverse());
+  assert.equal(preview.total,3432);
+  assert.equal(preview.subtotal,4730);
+  const result=await api.calculateCartPlans(sampleCart,groups,preview);
+  assert.equal(result.singleQuote.confirmedByCart,true);
+  assert.equal(result.singleQuote.total,3432);
+  assert.equal(result.currentPlan.orders.length,1);
+  assert.equal(result.currentPlan.savings,1298);
+  assert.equal((await api.calculateCartPlans(sampleCart,groups)).singleQuote.total,4730);
+  assert.equal((await api.calculateCartPlans(sampleCart.slice(1),groups)).singleQuote.total,4334);
+  for (const changed of [text+text,text.replace("6作","5作"),text.replace("4,730","4,731"),
+    text.replaceAll("JPY","CNY"),text.replace("本月","下月")]) assert.equal(read(changed),null);
+  assert.equal(read(text,sampleCart,sampleCart.slice(0,5)),null);
+  assert.equal(read(text,sampleCart,[...sampleCart.slice(0,5),product("RJ999999",396)]),null);
+  assert.equal(read(text,sampleCart,[{...sampleCart[0],price:395},...sampleCart.slice(1)]),null);
+  assert.equal(read(text,sampleCart,sampleCart,[...groups,...groups]),null);
+  assert.equal(read(text,sampleCart,sampleCart,api.groupDealCoupons([{...raw,info:"不可混购"}])),null);
+  const mismatch=await api.calculateCartPlans(sampleCart,groups,read(text.replace("3,432","3,430")));
+  assert.equal(mismatch.singleQuote.total,4730);
+  assert.equal(mismatch.previewConflict.total,3430);
+  assert.equal(mismatch.splitPlan,null);
+  assert.equal(mismatch.orderPlans.length,1);
+  assert.ok(mismatch.limitations.some(note=>note.includes("试算与逐件计算不一致")));
+  const sameName=api.groupDealCoupons([translated]);
+  const higher=read(text.replace(raw.coupon_name,translated.coupon_name).replace("3,432","3,435"),
+    sampleCart,sampleCart,sameName);
+  assert.equal((await api.calculateCartPlans(sampleCart,sameName,higher)).previewConflict.total,3435);
+});
+
+test("翻译券的官方分类限制、金额门槛与逐件价格对凑单候选同样生效", async () => {
+  sandbox.rules = new Map();
+  const products=sampleCart.map((item,i)=>({...item,customGenres:i<5?["included"]:[]}));
+  const raw={...translated,condition_type:"custom_genre",conditions:{
+    custom_genre:["included"],post_condition:{count:3,price:1},price_sum:4400}};
+  const groups=api.groupDealCoupons([raw]);
+  const [option]=api.buildDealCouponOptions(groups,products[0],products);
+  assert.equal(option.spendShortfall,66);
+  assert.equal(option.ready,false);
+  assert.equal((await api.calculateCartPlans(products,groups)).currentBestTotal,4730);
+  const eligible=api.groupDealCoupons([{...raw,conditions:{...raw.conditions,price_sum:4334}}]);
+  assert.equal((await api.calculateCartPlans(products,eligible)).singleQuote.total,3432);
+  assert.equal(api.recommendationCandidatePricing(products[0],{coupon:eligible[0]},eligible,new Map()).recommendationPrice,278);
+});
+
+test("百分比券保留逐件舍尾结果，折扣上限和固定减额只扣一次", async () => {
+  sandbox.rules = new Map();
+  const products = [19,101].map((amount,i)=>product(`RJ10000${i+1}`,amount));
+  const result = await api.calculateCartPlans(products,[coupon({discount:30})]);
+  assert.equal(result.singleQuote.discount,35);
+  assert.deepEqual(Array.from(api.recommendationFinalPriceMap(result).values()),[14,71]);
+  for (const cap of [coupon({discount:30,maxDiscount:23}),coupon({discount:23,discountType:"fixed"})]) {
+    const capped = await api.calculateCartPlans(products,[cap]);
+    assert.equal(capped.singleQuote.discount,23);
+    if (cap.maxDiscount) assert.ok(capped.singleQuote.lines.every(line=>line.couponCapped));
+    assert.equal(Array.from(api.recommendationFinalPriceMap(capped).values()).reduce((a,b)=>a+b,0),97);
+  }
+});
 
 test("分单清单保留官方券名称，方便在结算页找到对应优惠券", async () => {
   sandbox.rules = new Map();

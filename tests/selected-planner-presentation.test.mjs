@@ -96,6 +96,38 @@ test("固定满减逐件整数分摊相加等于订单应付，清楚标记非�
   assert.doesNotMatch(visible(result),/RJ100001|RJ100002/);
 });
 
+test("同单不同范围按行展示券减额、未用券商品和分单实际节省",()=>{
+  const {api}=runtime();
+  const items=[396,198,1386,1584,770,396].map((price,i)=>product(`RJ10000${i+1}`,`作品${i}`,price));
+  const calculation=planFor(items,1298);
+  const order=calculation.singleQuote;
+  order.couponName="翻译作品券";
+  calculation.plannerCoupons=[{id:order.couponId,minEligibleCount:3}];
+  order.lines.forEach((line,i)=>{
+    line.couponTarget=i<5;
+    if (line.couponTarget) line.uncappedDiscount=[118,59,415,475,231][i];
+  });
+  const result=new Element("div");
+  api.renderSelectedPlanResults(result,calculation,items);
+  const rows=find(result,"dltracker-selected-product").map(visible);
+  assert.match(rows[0],/本单券后 278円.*券减 118円/);
+  assert.match(rows[5],/本单价格 396円.*不参与本券优惠/);
+  assert.match(visible(result),/5 件享券，另 1 件不参与本券优惠/);
+  assert.match(visible(result),/合为一单即可/);
+  assert.match(visible(result),/4730円 − 券优惠 1298円 = 应付 3432円/);
+  assert.doesNotMatch(visible(result),/全部作品适用|少付 0円/);
+  calculation.currentBestTotal=3373;
+  calculation.orderPlans=[{total:3373,orders:[planFor(items.slice(0,5),1298).singleQuote,
+    planFor(items.slice(5),59).singleQuote]}];
+  api.renderSelectedPlanResults(result,calculation,items);
+  assert.match(visible(result),/合为一单需付 3432円，分单可再省 59円/);
+  calculation.previewConflict={name:"翻译作品券",total:3431};
+  api.renderSelectedPlanResults(result,calculation,items);
+  assert.match(visible(result),/官网合单试算 3431円/);
+  assert.match(visible(result),/脚本估算 · 2 单 · 3373円/);
+  assert.doesNotMatch(visible(result),/推荐方案|分单可再省|用券共省|拆单不会更省/);
+});
+
 test("三件各1円减2円时尾差不超过任何一件，所有分摊精确合计",()=>{
   const {sandbox}=runtime();
   for (const prices of [[1,1,1],[0,1,0],[5,1,1],[3,7,11],[200,900,0,5]]) {

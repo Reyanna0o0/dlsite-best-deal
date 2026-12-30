@@ -1202,20 +1202,28 @@
       if (coupon && !coupon.bulkStackable && lines.some((line, index) =>
         line.dealApplied && !items[selected[index]].setCouponCompatible)) continue;
       const subtotal = lines.reduce((sum, line) => sum + line.price, 0);
-      const couponBase = lines
-        .filter((line) => line.couponTarget)
-        .reduce((sum, line) => sum + line.price, 0);
+      const targetLines = lines.filter((line) => line.couponTarget);
+      const couponBase = targetLines.reduce((sum, line) => sum + line.price, 0);
       const thresholdBase =
         coupon?.minSpendScope === "eligible" ? couponBase : subtotal;
       if (coupon && thresholdBase < coupon.minSpend) continue;
 
       let discount = 0;
       if (coupon) {
-        discount =
-          coupon.type === "fixed"
-            ? Math.min(coupon.value, couponBase)
-            : Math.floor((couponBase * coupon.value) / 100);
+        if (coupon.type === "fixed") {
+          discount = Math.min(coupon.value, couponBase);
+        } else {
+          // DLsite 按作品舍去优惠额不足 1 円的部分，再对整张券应用上限。
+          const rate = Math.min(100, coupon.value);
+          for (const line of targetLines) {
+            line.uncappedDiscount = Math.floor(line.price * rate / 100);
+            discount += line.uncappedDiscount;
+          }
+        }
         if (coupon.maxDiscount > 0) {
+          if (coupon.type === "percent" && discount > coupon.maxDiscount) {
+            for (const line of targetLines) line.couponCapped = true;
+          }
           discount = Math.min(discount, coupon.maxDiscount);
         }
         discount = Math.max(0, Math.min(discount, subtotal));
@@ -1227,9 +1235,7 @@
         total: subtotal - discount,
         couponId: coupon?.id || null,
         couponName: coupon?.name || null,
-        targetIds: lines
-          .filter((line) => line.couponTarget)
-          .map((line) => line.id),
+        targetIds: targetLines.map((line) => line.id),
         lines,
       };
       if (
@@ -2185,6 +2191,23 @@
       : Number.POSITIVE_INFINITY;
   }
 
+  function dealCouponOrderPolicy(coupon) {
+    const clean = (value) => String(value || "").normalize("NFKC").replace(/\s/g, "");
+    const terms = clean([coupon.name, coupon.info, coupon.conditionInfo,
+      coupon.raw.description, coupon.raw.notes].join(" "));
+    const allRequired = /(?:全部|所有|全ての|すべての|全)(?:商品|作品).{0,12}(?:必须|必須|均需|均须|対象である|対象の場合のみ)/;
+    const noMixing = /(?:不可|不能|禁止)(?:混[合购購]|同[单單])|対象外.{0,16}(?:併用不可|利用不可|利用できません)|all(?:works|items|titles)must/i;
+    if (allRequired.test(terms) || noMixing.test(terms)) return "exclusive";
+    // 官网在达标的翻译作品同单加入范围外商品后，仍只对适用商品给出优惠。
+    // 只认已核对的券种，实际命中仍由官方商品范围逐件决定。
+    if (coupon.discountType === "percent" && coupon.discount === 30 && coupon.minCount === 3 &&
+      !coupon.ruleIssues.length && (coupon.productIds.length || coupon.customGenres.length) &&
+      /翻[译譯訳]作品|みんなで翻訳|translated(?:works|titles)|번역작품/i.test(clean(coupon.name))) {
+      return "eligible-only";
+    }
+    return "unconfirmed";
+  }
+
   function normalizeDealCoupon(raw, index = 0) {
     if (!raw || typeof raw !== "object") return null;
     const discountKind = String(raw.discount_type || "").toLowerCase();
@@ -2206,7 +2229,10 @@
       textMinimum ? dealNumber(textMinimum[1]) : 0,
     );
     const postCondition = conditions.post_condition || {};
-    const minCount = Math.max(1, Math.round(dealNumber(dealTokens(postCondition.count)[0], 1)));
+    const countLabel = dealPlainText(raw.coupon_name).normalize("NFKC").replace(/\s/g, "")
+      .match(/(?:满|滿)(\d+)(?:部|件)(?:可用|可使用|起用)/);
+    const minCount = Math.max(1, Math.round(dealNumber(dealTokens(postCondition.count)[0],
+      countLabel ? Number(countLabel[1]) : 1)));
     const repeatable = raw.is_multiple_use === true ||
       raw.is_multiple_use === 1 || raw.is_multiple_use === "1" ||
       /何回でも|回数制限なし|不限次数|无限使用|무제한|횟수 제한 없음/i.test(combinedText);
@@ -2248,6 +2274,7 @@
         !/(?:併用不可|併用できません|不可叠加)/i.test(combinedText),
       raw,
     };
+    coupon.orderPolicy = dealCouponOrderPolicy(coupon);
     coupon.remainingUses = coupon.usageLimit > 0
       ? Math.max(0, coupon.usageLimit - coupon.usageCount)
       : repeatable ? Number.POSITIVE_INFINITY : 1;
@@ -2320,6 +2347,7 @@
       coupon.repeatable ? "repeat" : "single",
       coupon.relativeExpiry ? "relative" : "fixed-expiry",
       coupon.bulkStackable ? "bulk-stack" : "bulk-unconfirmed",
+      coupon.orderPolicy,
       (coupon.ruleIssues || []).join(","),
     ].join("|");
   }
@@ -2340,7 +2368,7 @@
       }
       const terms = (entry) => [entry.discountType, entry.discount, entry.maxDiscount,
         entry.minSpend, entry.minCount, entry.maxPrice, entry.repeatable, entry.remainingUses,
-        entry.bulkStackable].join("|");
+        entry.bulkStackable, entry.orderPolicy].join("|");
       if (terms(existing) !== terms(coupon)) {
         existing.ruleIssues = [...new Set([...(existing.ruleIssues || []), "同一券编号的条件记录冲突"])];
         continue;
@@ -2477,12 +2505,16 @@
     return (Array.isArray(coupons) ? coupons : [])
       .filter((coupon) => couponMatchesDealProduct(coupon, product))
       .map((coupon) => {
-        const eligibleCartCount = cart.filter((item) =>
+        const eligible = cart.filter((item) =>
           couponMatchesDealProduct(coupon, item),
-        ).length;
-        const countShortfall = Math.max(0, coupon.minCount - eligibleCartCount);
-        const spendShortfall = Math.max(0, coupon.minSpend - cartSubtotal);
+        );
+        const eligibleCartCount = eligible.length;
         const incompatibleCount = cart.length - eligibleCartCount;
+        const eligibleSubtotal = incompatibleCount
+          ? eligible.reduce((sum, item) => sum + Math.max(0, dealNumber(item.price)), 0)
+          : cartSubtotal;
+        const countShortfall = Math.max(0, coupon.minCount - eligibleCartCount);
+        const spendShortfall = Math.max(0, coupon.minSpend - eligibleSubtotal);
         return {
           ...coupon,
           equivalentRate: couponEquivalentRate(coupon, product),
@@ -2491,7 +2523,7 @@
           countShortfall,
           spendShortfall,
           incompatibleCount,
-          ready: cart.length > 0 && incompatibleCount === 0 &&
+          ready: eligibleCartCount > 0 && (incompatibleCount === 0 || coupon.orderPolicy === "eligible-only") &&
             countShortfall === 0 && spendShortfall === 0,
         };
       })
@@ -2641,10 +2673,8 @@
       : 0;
     const singleCoupons = (Array.isArray(couponOptions) ? couponOptions : [])
       .filter((coupon) => coupon.minCount <= 1 && coupon.minSpend <= currentPrice);
-    const rates = [0, ...singleCoupons.map((coupon) => coupon.equivalentRate)];
-    const singleBestPrice = Math.min(...rates.map((couponRate) => Math.round(
-      officialPrice * (1 - saleRate / 100) * (1 - couponRate / 100),
-    )));
+    const singleBestPrice = Math.min(currentPrice, ...singleCoupons.map((coupon) =>
+      currentPrice - dealCouponDiscountAtPrice(coupon, currentPrice)));
     const bulkNeedsOthers = dealNumber(bulkRule?.minCount, 1) > 1 &&
       dealNumber(bestReach?.bulkRate) > saleRate;
     return !bulkNeedsOthers && singleBestPrice <= targetPrice;
@@ -6577,8 +6607,6 @@
 
   function browseOfferFilterChoices(cards) {
     const active = latestDealContext.cartSnapshot.active || [];
-    const activeSubtotal = active.reduce((sum, item) =>
-      sum + Math.max(0, dealNumber(item?.price)), 0);
     const seen = new Set();
     const offerOptions = [];
     const cacheRules = loadDealCache().bulkRules || {};
@@ -6600,7 +6628,8 @@
       const value = `coupon:${coupon.groupKey || coupon.id}`;
       if (seen.has(value)) continue;
       seen.add(value);
-      const count = active.filter((item) => couponMatchesDealProduct(coupon, item)).length;
+      const eligible = active.filter((item) => couponMatchesDealProduct(coupon, item));
+      const count = eligible.length;
       const sample = cards
         .map(({ id }) => dealInsightById.get(String(id).toUpperCase())?.product)
         .find((product) => product && couponMatchesDealProduct(coupon, product));
@@ -6610,7 +6639,8 @@
         progress.push(`${count >= coupon.minCount ? "已满" : "已有"}${count}/${coupon.minCount}部`);
       }
       if (coupon.minSpend > 0) {
-        progress.push(`${activeSubtotal >= coupon.minSpend ? "已满" : "已有"}${Math.round(activeSubtotal).toLocaleString("ja-JP")}/${Math.round(coupon.minSpend).toLocaleString("ja-JP")}円`);
+        const subtotal = eligible.reduce((sum, item) => sum + Math.max(0, dealNumber(item.price)), 0);
+        progress.push(`${subtotal >= coupon.minSpend ? "已满" : "已有"}${Math.round(subtotal).toLocaleString("ja-JP")}/${Math.round(coupon.minSpend).toLocaleString("ja-JP")}円`);
       }
       if (!progress.length) progress.push("无门槛");
       const categories = couponCategoryLabels(coupon);
@@ -7432,10 +7462,10 @@
         minEligibleCount: coupon.minCount,
         maxDiscount: coupon.maxDiscount || 0,
         scope: "all",
-        minSpendScope: "order",
+        minSpendScope: coupon.orderPolicy === "eligible-only" ? "eligible" : "order",
         stackMode: "after",
         allEligible: false,
-        requireAllEligible: true,
+        requireAllEligible: coupon.orderPolicy !== "eligible-only",
         bulkStackable: coupon.bulkStackable === true,
         repeatable: coupon.repeatable && !Number.isFinite(coupon.remainingUses),
         maxUses: Number.isFinite(coupon.remainingUses)
@@ -7471,7 +7501,7 @@
     }));
   }
 
-  async function calculateCartPlans(products, coupons) {
+  async function calculateCartPlans(products, coupons, cartPreview = null) {
     const selected = Array.isArray(products) ? products : [];
     const invalid = selected.filter((product) => !product?.id || product.priceKnown === false ||
       !Number.isFinite(dealNumber(product?.price, NaN)) || dealNumber(product.price) < 0);
@@ -7519,8 +7549,30 @@
     const exact = items.length <= DEAL_PLANNER_MAX_ITEMS &&
       plannerCoupons.length <= DEAL_PLANNER_MAX_COUPONS;
     const platformTotal = items.reduce((sum, item) => sum + item.regularPrice, 0);
-    const singleQuote = quoteBestSingleOrder(items, plannerCoupons);
+    let singleQuote = quoteBestSingleOrder(items, plannerCoupons);
     const currentPlan = exact ? optimizeDealPlan(items, plannerCoupons) : null;
+    // 官网的即时试算只证明当前这一整车可行。不要放宽其他子集或下次报价的条件。
+    const previewCoupon = cartPreview && plannerCoupons.find((entry) => entry.id === cartPreview.id);
+    let previewConflict = null;
+    if (previewCoupon && cartPreview.subtotal === platformTotal) {
+      const trial = quoteBestSingleOrder(items, [{
+        ...previewCoupon, requireAllEligible: false, minSpendScope: "eligible",
+      }]);
+      const matches = trial.couponId === previewCoupon.id && trial.subtotal === cartPreview.subtotal &&
+        trial.total === cartPreview.total && trial.discount > 0;
+      if (matches && trial.total <= singleQuote.total) {
+        singleQuote = { ...trial, couponName: cartPreview.name, confirmedByCart: true };
+        if (currentPlan && singleQuote.total <= currentPlan.total) {
+          currentPlan.total = singleQuote.total;
+          currentPlan.discount = singleQuote.discount;
+          currentPlan.savings = currentPlan.baseline - singleQuote.total;
+          currentPlan.orders = [singleQuote];
+        }
+      } else if (!matches && (cartPreview.total <= singleQuote.total || singleQuote.couponId === previewCoupon.id)) {
+        previewConflict = cartPreview;
+        limitations.push("官网用券试算与逐件计算不一致，暂不比较拆单节省金额");
+      }
+    }
     const currentBestTotal = currentPlan?.total ?? singleQuote.total;
     // 不再把取消门槛后的虚构金额称作整车最低。旧字段保留给现有消费者。
     const theoreticalPlan = currentPlan;
@@ -7528,7 +7580,7 @@
     if (!exact) limitations.push(`超过精确分单范围（${DEAL_PLANNER_MAX_ITEMS} 部/${DEAL_PLANNER_MAX_COUPONS} 种券），仅比较合法单笔报价，不保证全局最低`);
     const orderPlans = [{ kind: exact ? "best" : "single", label: exact ? "已确认规则内最低总价" : "单笔可行方案",
       total: currentBestTotal, orders: currentPlan?.orders || [singleQuote], exact }];
-    if (currentPlan?.orders.length > 1) orderPlans.push({ kind: "single", label: "少操作：合为一单",
+    if (currentPlan?.orders.length > 1 && !previewConflict) orderPlans.push({ kind: "single", label: "少操作：合为一单",
       total: singleQuote.total, orders: [singleQuote], exact: true });
     return {
       empty: false,
@@ -7538,6 +7590,7 @@
       plannerCoupons,
       platformTotal,
       singleQuote,
+      previewConflict,
       currentPlan,
       currentBestTotal,
       theoreticalPlan,
@@ -7547,7 +7600,7 @@
       limitations,
       excludedCouponCount: excluded.length,
       optimality: exact ? "exact" : "single-order-only",
-      splitPlan: currentPlan && currentPlan.total < singleQuote.total &&
+      splitPlan: !previewConflict && currentPlan && currentPlan.total < singleQuote.total &&
         currentPlan.orders.length > 1 ? currentPlan : null,
     };
   }
@@ -7812,27 +7865,6 @@
       null;
   }
 
-  function recommendationCouponRateAtPrice(coupon, product, platformPrice) {
-    if (!coupon) return 0;
-    if (coupon.discountType === "fixed") {
-      if (platformPrice < dealNumber(coupon.minSpend)) return 0;
-      return platformPrice > 0 ? dealCouponDiscountAtPrice(coupon, platformPrice) / platformPrice * 100 : 0;
-    }
-    if (coupon.discountType === "percent") {
-      const rawDiscount = platformPrice * Math.min(100, coupon.discount) / 100;
-      const discount = coupon.maxDiscount > 0
-        ? Math.min(rawDiscount, coupon.maxDiscount)
-        : rawDiscount;
-      return platformPrice > 0 ? discount / platformPrice * 100 : 0;
-    }
-    if (!(coupon.minSpend > 0)) {
-      return platformPrice > 0
-        ? Math.min(100, coupon.discount / platformPrice * 100)
-        : 0;
-    }
-    return couponEquivalentRate(coupon, product);
-  }
-
   function recommendationCandidatePricing(product, offer, coupons, rules) {
     const officialPrice = Math.max(
       dealNumber(product.price),
@@ -7850,27 +7882,20 @@
     const useActivity = Boolean(rule) &&
       (offer.needsActivity || activityRate > saleRate + 0.001);
     const platformRate = useActivity ? activityRate : saleRate;
-    const platformPrice = Math.round(officialPrice * (1 - platformRate / 100));
+    const platformPrice = useActivity ? Math.round(activityUnit) : dealNumber(product.price);
     const coupon = offer.coupon || highestRecommendationCoupons(coupons, product)[0] || null;
-    const couponRate = recommendationCouponRateAtPrice(
-      coupon,
-      product,
-      platformPrice,
-    );
-    const recommendationPrice = Math.max(
-      0,
-      Math.round(platformPrice * (1 - couponRate / 100)),
-    );
+    const priceWithCoupon = (item) => !item ||
+      (item.discountType === "fixed" && platformPrice < dealNumber(item.minSpend))
+      ? platformPrice : platformPrice - dealCouponDiscountAtPrice(item, platformPrice);
+    const recommendationPrice = priceWithCoupon(coupon);
     const totalRate = officialPrice > 0
       ? Math.max(0, (1 - recommendationPrice / officialPrice) * 100)
       : 0;
     const couponState = coupon
       ? recommendationCouponEligibility(coupon, coupons, product)
       : { tied: [] };
-    const equalCouponPaths = (couponState.tied || []).filter((item) => {
-      const rate = recommendationCouponRateAtPrice(item, product, platformPrice);
-      return Math.round(platformPrice * (1 - rate / 100)) === recommendationPrice;
-    });
+    const equalCouponPaths = (couponState.tied || []).filter((item) =>
+      priceWithCoupon(item) === recommendationPrice);
     const alternativeLabels = equalCouponPaths.length
       ? [`同档券：${equalCouponPaths.map((item) => compactCouponListLabel({
           ...item,
@@ -8070,9 +8095,14 @@
         0,
       );
       const discountTotal = Math.max(0, Math.min(Math.floor(dealNumber(order.discount)), couponBase));
+      // 百分比券保留每件实际减额。触发封顶时只在这些减额内分摊，固定券按价格分摊。
+      const byDiscount = targets.every((line) => Number.isInteger(line.uncappedDiscount));
+      const weightTotal = byDiscount
+        ? targets.reduce((sum, line) => sum + line.uncappedDiscount, 0) : couponBase;
       const shares = targets.map((line, index) => {
         const price = Math.max(0, dealNumber(line.price));
-        const ideal = couponBase > 0 ? discountTotal * price / couponBase : 0;
+        const weight = byDiscount ? line.uncappedDiscount : price;
+        const ideal = weightTotal > 0 ? discountTotal * weight / weightTotal : 0;
         return { line, index, price, discount: Math.floor(ideal), remainder: ideal - Math.floor(ideal) };
       });
       let remaining = discountTotal - shares.reduce((sum, share) => sum + share.discount, 0);
@@ -13749,6 +13779,10 @@
     if (dealNumber(option?.spendShortfall) > 0) {
       progress.push(`还差${toYen(option.spendShortfall)}`);
     }
+    if (option?.incompatibleCount > 0) {
+      if (option.orderPolicy !== "eligible-only") progress.push(`需分开${option.incompatibleCount}部`);
+      else if (option.ready) progress.push(`可用（仅${option.eligibleCartCount}部）`);
+    }
     return `${conditions.join("＋")}·${progress.join("＋") || "可用"}`;
   }
 
@@ -14951,11 +14985,40 @@
     ]).sort((a, b) => a[0].localeCompare(b[0])));
   }
 
+  function selectedCartCouponPreview(root, active, products, coupons) {
+    if (!active?.length || active.length !== products.length || !root?.body) return null;
+    const prices = new Map(active.map((item) => [item.id, item.price]));
+    if (prices.size !== active.length || active.some((item) => item.priceKnown === false) ||
+      products.some((item) => item.bulkbuyKey || item.bulkbuyMarked || prices.get(item.id) !== item.price)) return null;
+
+    // 仅在手动计算整车时读取页面可见的小计和用券栏。跳过多份报价、其他货币及未知布局。
+    const clean = (value) => String(value || "").normalize("NFKC").replace(/\s/g, "");
+    const text = clean(root.body.innerText);
+    const summary = /小[计計]\((\d+)(?:作|作品|件|点)\)([\d,]+)(?:JPY|円)(?:[\d,]+(?:JPY|円))?(?:有可以使用的优惠券|有可使用的優惠券|利用可能なクーポン(?:があります)?)(.{1,180}?)(?:使用优惠券时|使用優惠券時|クーポン(?:適用|利用|使用)時)([\d,]+)(?:JPY|円)/gi;
+    const matches = [...text.matchAll(summary)];
+    if (matches.length !== 1) return null;
+    const [, count, before, name, after] = matches[0];
+    const subtotal = Number(before.replace(/,/g, ""));
+    const total = Number(after.replace(/,/g, ""));
+    if (Number(count) !== products.length || subtotal !== products.reduce((sum, p) => sum + p.price, 0) ||
+      !Number.isSafeInteger(total) || total < 0 || total >= subtotal) return null;
+    const groups = coupons.filter((coupon) => (coupon.names || [coupon.name]).some((n) => clean(n) === name));
+    if (groups.length !== 1) return null;
+    const [coupon] = groups;
+    if (coupon.ruleIssues?.length || coupon.orderPolicy === "exclusive" || coupon.discountType !== "percent") return null;
+    return { id: coupon.groupKey || coupon.id, name: (coupon.names || [coupon.name]).find((n) => clean(n) === name),
+      subtotal, total };
+  }
+
   function selectedProductWithMetadata(item, product) {
-    // 用官网单件价重算分单，避免把原订单已满足的合购优惠再次扣除。
+    // 普通商品以购物车可见日元价为准。有合购时用官网单件价重算，避免扣两次。
+    const bulkbuyKey = item.bulkbuyKey || product.bulkbuyKey || "";
+    const useCartPrice = !bulkbuyKey && !item.bulkbuyMarked && !product.bulkbuyMarked &&
+      item.priceKnown !== false && Number.isFinite(item.price) && item.price >= 0;
     return {
       ...item, ...product, id: item.id, title: product.title && product.title !== item.id ? product.title : item.title,
-      bulkbuyKey: item.bulkbuyKey || product.bulkbuyKey || "",
+      price: useCartPrice ? item.price : product.price,
+      bulkbuyKey, bulkbuyMarked: Boolean(item.bulkbuyMarked || product.bulkbuyMarked),
     };
   }
 
@@ -15018,7 +15081,7 @@
     }));
   }
 
-  function appendSelectedPlannerProduct(parent, product, line, finalPrice, money) {
+  function appendSelectedPlannerProduct(parent, product, line, finalPrice, money, hasCoupon = false) {
     const display = product.plannerDisplay || selectedPlannerProductDisplay(product);
     const row = document.createElement("li");
     row.className = "dltracker-selected-product";
@@ -15061,11 +15124,18 @@
     }
     const price = document.createElement("p");
     price.className = "dltracker-selected-product-price";
-    price.textContent = `${line.couponTarget ? "本单券后分摊" : line.dealApplied ? "本单活动价" : "本单价格"} ${money(finalPrice)}`;
+    const saving = line.price - finalPrice;
+    const exactDiscount = line.couponTarget && !line.couponCapped && line.uncappedDiscount === saving;
+    const label = line.couponTarget
+      ? (exactDiscount ? "本单券后" : "本单券后分摊")
+      : line.dealApplied ? "本单活动价" : "本单价格";
+    price.textContent = `${label} ${money(finalPrice)}`;
     content.appendChild(price);
     const facts = document.createElement("p");
     facts.className = "dltracker-selected-product-facts";
     const pieces = [`平台 ${toYen(product.price)}`];
+    if (exactDiscount) pieces.push(`券减 ${toYen(saving)}`);
+    if (hasCoupon && !line.couponTarget) pieces.push("不参与本券优惠");
     const record = product.historyRecord;
     const lowest = record && isSameLanguageHistoryRecord(record, product) ? safeNumber(record.lowestPrice) : undefined;
     if (Number.isFinite(lowest) && hasEffectiveDiscount(record)) {
@@ -15183,20 +15253,33 @@
     const byId = new Map(products.map((product) => [String(product.id).toUpperCase(), product]));
     const intro = document.createElement("p");
     intro.className = "dltracker-planner-result-summary";
-    intro.textContent = `${calculation.exact && !limitations.length ? "所选作品最低总价" : "按已确认规则找到的方案"} ${money(calculation.currentBestTotal)} · ${products.length} 件`;
+    const conflict = calculation.previewConflict;
+    intro.textContent = conflict
+      ? `官网合单试算 ${money(conflict.total)} · ${products.length} 件`
+      : `${calculation.exact && !limitations.length ? "所选作品最低总价" : "按已确认规则找到的方案"} ${money(calculation.currentBestTotal)} · ${products.length} 件`;
     container.appendChild(intro);
-    if (calculation.singleQuote) {
+    const recommendedOrders = plans[0]?.orders || [];
+    if (conflict) {
+      const warning = document.createElement("p");
+      warning.className = "dltracker-planner-warning";
+      warning.textContent = `「${conflict.name}」与脚本估算有出入，请先核对官网结算页。`;
+      container.appendChild(warning);
+    } else if (calculation.singleQuote && products.length > 1 && calculation.exact) {
       const comparison = document.createElement("p");
       comparison.className = "dltracker-planner-muted";
-      comparison.textContent = `单笔合法方案 ${money(calculation.singleQuote.total)}；推荐方案少付 ${money(Math.max(0, calculation.singleQuote.total - calculation.currentBestTotal))}。`;
+      const savedBySplit = calculation.singleQuote.total - calculation.currentBestTotal;
+      comparison.textContent = savedBySplit > 0
+        ? `合为一单需付 ${money(calculation.singleQuote.total)}，分单可再省 ${money(savedBySplit)}。`
+        : "按已确认的优惠合为一单即可，拆单不会更省。";
       container.appendChild(comparison);
     }
-    const recommendedOrders = plans[0]?.orders || [];
     const couponSavings = recommendedOrders.reduce((sum, order) => sum + Math.max(0, order.discount || 0), 0);
-    const advice = document.createElement("p");
-    advice.className = "dltracker-selected-purchase-advice";
-    advice.textContent = `用券共省 ${toYen(couponSavings)}；下列券后金额为本单分摊，不能视作独立单买价。`;
-    container.appendChild(advice);
+    if (couponSavings > 0 && !conflict) {
+      const advice = document.createElement("p");
+      advice.className = "dltracker-selected-purchase-advice";
+      advice.textContent = `用券共省 ${toYen(couponSavings)}。券后金额以本单为准，不能视作独立单买价。`;
+      container.appendChild(advice);
+    }
     const seen = new Set();
     plans.forEach((plan, planIndex) => {
       const signature = JSON.stringify(plan.orders.map((order) => [order.couponId, order.lines.map((line) => line.id).sort()]).sort());
@@ -15207,7 +15290,8 @@
       group.open = planIndex === 0;
       const heading = document.createElement("summary");
       const extra = plan.total - calculation.currentBestTotal;
-      heading.textContent = `${planIndex === 0 ? "推荐方案" : "少分单备选"} · ${plan.orders.length} 单 · ${money(plan.total)}${extra > 0 ? `（多付 ${money(extra)}）` : ""}`;
+      const planLabel = conflict ? "脚本估算" : planIndex === 0 ? "推荐方案" : "少分单备选";
+      heading.textContent = `${planLabel} · ${plan.orders.length} 单 · ${money(plan.total)}${extra > 0 ? `（多付 ${money(extra)}）` : ""}`;
       group.appendChild(heading);
       const finalPrices = recommendationFinalPriceMap({ currentPlan: plan });
       plan.orders.forEach((order, index) => {
@@ -15221,9 +15305,8 @@
         for (const line of order.lines) {
           const product = byId.get(String(line.id).toUpperCase()) || { id: line.id, title: line.title, price: line.price };
           appendSelectedPlannerProduct(list, product, line,
-            finalPrices.get(String(line.id).toUpperCase()) ?? line.price, money);
+            finalPrices.get(String(line.id).toUpperCase()) ?? line.price, money, Boolean(order.couponId));
         }
-        card.appendChild(list);
         const coupon = calculation.plannerCoupons?.find((entry) => entry.id === order.couponId);
         if (coupon) {
           const conditions = [];
@@ -15231,9 +15314,13 @@
           if (coupon.minEligibleCount > 1) conditions.push(`${coupon.minEligibleCount} 件起用`);
           const valid = document.createElement("p");
           valid.className = "dltracker-planner-muted";
-          valid.textContent = `本单全部作品适用${conditions.length ? `，${conditions.join("、")}已满足` : "，无金额/件数门槛"}。`;
+          const covered = order.lines.filter((line) => line.couponTarget).length;
+          const coverage = covered === order.lines.length ? "本单全部作品适用"
+            : `本单 ${covered} 件享券，另 ${order.lines.length - covered} 件不参与本券优惠`;
+          valid.textContent = `${coverage}${conditions.length ? `，${conditions.join("、")}已满足` : ""}。${order.confirmedByCart ? "与官网购物车试算一致。" : ""}`;
           card.appendChild(valid);
         }
+        card.appendChild(list);
         const total = document.createElement("p");
         total.className = "dltracker-planner-order-total";
         total.textContent = `活动后小计 ${money(order.subtotal)} − 券优惠 ${money(order.discount)} = 应付 ${money(order.total)}`;
@@ -15250,9 +15337,9 @@
     }
     const note = document.createElement("p");
     note.className = "dltracker-planner-muted";
-    note.textContent = "按上述分组在官网分别结算；未选作品需暂时留在稍后再买。建议不会移动作品、套券或下单，最终金额以官网结算为准。";
+    note.textContent = "仅计算勾选的作品。脚本不会移动作品、套券或下单，最终金额以官网结算为准。";
     container.appendChild(note);
-    if (context?.later?.length) appendSelectedPlannerExtras(container, context);
+    if (context?.later?.length && !conflict) appendSelectedPlannerExtras(container, context);
   }
 
   function selectedPlannerContextIsCurrent(context) {
@@ -15385,6 +15472,9 @@
     const ids = loadSelectedPlanIds();
     if (!ids.length) return;
     root.dataset.calculating = "true";
+    // 重算会主动刷新过期的官方券。旧方案的时间戳不能让这次重算自行失效。
+    delete root.dataset.planCouponStamp;
+    delete root.selectedPlanContext;
     const accountKey = currentAccountKey();
     const revision = root.dataset.planRevision || "0";
     const resultBox = root.querySelector(".dltracker-planner-result");
@@ -15408,12 +15498,15 @@
       const rawCoupons = await ensureDealCoupons(stale);
       const couponStamp = selectedPlanCouponStamp();
       const coupons = groupDealCoupons(rawCoupons);
-      const calculation = await calculateCartPlans(products, coupons);
+      const preview = selectedCartCouponPreview(document, snapshot.active, products, coupons);
+      const calculation = await calculateCartPlans(products, coupons, preview);
       if (calculation.blocked) {
         throw new Error((calculation.limitations || []).join("；") || "所选作品信息不完整，暂不能计算。");
       }
-      const freshSelected = selectedPlannerProducts(cartSnapshotFromRoot(document), ids);
+      const freshSnapshot = cartSnapshotFromRoot(document);
+      const freshSelected = selectedPlannerProducts(freshSnapshot, ids);
       if (revision !== (root.dataset.planRevision || "0") ||
+        (preview && JSON.stringify(preview) !== JSON.stringify(selectedCartCouponPreview(document, freshSnapshot.active, products, coupons))) ||
         accountKey !== currentAccountKey() || couponStamp !== selectedPlanCouponStamp() ||
         JSON.stringify(ids) !== JSON.stringify(loadSelectedPlanIds()) ||
         startFingerprint !== selectedPlanFingerprint(freshSelected)) {
