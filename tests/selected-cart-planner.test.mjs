@@ -98,6 +98,21 @@ test("分单按选中商品补齐活动编号，空接口值不抹掉购物车�
   assert.deepEqual(Array.from(h.state.quoteCalls[0].items, item => item.bulkbuyKey), ["CART", "API"]);
 });
 
+test("普通选品优先购物车日元价，合购按未合购单价重算，缺失标记不会被覆盖", async () => {
+  const h=harness();
+  const [first, second]=h.products;
+  second.bulkbuyMarked=true;
+  h.sandbox.ensureProductMetadataBatches=async()=>new Map([
+    [first.id,{...first,price:1350}],
+    [second.id,{...second,price:900,bulkbuyMarked:false}],
+  ]);
+  h.api.saveSelectedPlanIds([first.id,second.id]);
+  await h.api.calculateSelectedCartPlan(h.root);
+  const items=h.state.quoteCalls[0].items;
+  assert.deepEqual(Array.from(items,item=>item.price),[1000,900]);
+  assert.equal(items[1].bulkbuyMarked,true);
+});
+
 test("官方券读取失败不会退回无券报价并假报最优", async () => {
   const h = harness({ ensureDealCoupons: async () => { throw new Error("HTTP 403"); } });
   h.api.saveSelectedPlanIds(["RJ01248673"]);
@@ -129,6 +144,22 @@ test("计算期间账号券发生变化时旧方案作废", async () => {
   await h.api.calculateSelectedCartPlan(h.root);
   assert.match(h.result.textContent, /发生变化/);
   assert.equal(h.sandbox.rendered, undefined);
+});
+
+test("手动重算先放下上次报价，主动更新券缓存不会被旧时间戳误判",async()=>{
+  const h=harness();
+  h.api.saveSelectedPlanIds(["RJ01248673"]);
+  await h.api.calculateSelectedCartPlan(h.root);
+  assert.ok(h.root.dataset.planCouponStamp);
+  h.sandbox.ensureDealCoupons=async()=>{
+    assert.equal(h.root.dataset.planCouponStamp,undefined);
+    assert.equal(h.root.selectedPlanContext,undefined);
+    h.sandbox.loadDealCache=()=>({coupons:{loaded:true,fetchedAt:Date.now(),raw:[{coupon_id:"new"}]}});
+    return [{coupon_id:"new"}];
+  };
+  await h.api.calculateSelectedCartPlan(h.root);
+  assert.equal(h.state.quoteCalls.length,2);
+  assert.equal(h.root.selectedPlanContext.coupons[0].id,"new");
 });
 
 test("活动规则未知阻止生成整份购买清单", async () => {
