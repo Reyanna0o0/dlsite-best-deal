@@ -173,7 +173,7 @@ test("购物车重算本行与整车使用同一原生价，保留汇率价格�
     mapWithConcurrency: async (values, _limit, callback) => Promise.all(values.map(callback)),
     buildOrUpdateRecord: async () => ({ rjCode: cached.id, lowestPrice: 200 }), markDealProcessed: no,
   };
-  vm.runInNewContext(["dealNumber", "enrichCartSnapshotItem", "currencyRateFromProducts", "nativePriceText",
+  vm.runInNewContext(["normalizeBulkbuyKey", "cartBulkInfoFromNode", "dealNumber", "enrichCartSnapshotItem", "currencyRateFromProducts", "nativePriceText",
     "lastYenPriceFromText", "cartCurrentPriceFromNode", "enhanceGenericBrowseCards"].map(fn).join("\n") +
     "\nglobalThis.run = enhanceGenericBrowseCards; globalThis.rate = currencyRateFromProducts;", sandbox);
   await sandbox.run([], [{ id: cached.id, price: 900, priceKnown: true }]);

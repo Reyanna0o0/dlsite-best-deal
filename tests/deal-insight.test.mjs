@@ -555,11 +555,28 @@ test("定额型活动按「3件999円」解析，而不是当成无折扣", () =
   assert.equal(rule.discountRate, 0);
   assert.equal(rule.minCount, 3);
   assert.equal(bulkRuleLabel(rule), "3件999円");
-  const now = new Date();
-  const expected = [0, 1].map((offset) => Date.UTC(
-    now.getFullYear() + offset, 9, 29, 13 - 9, 59, 0,
-  )).find((value) => value >= Date.now() - 24 * 60 * 60 * 1000);
-  assert.equal(rule.expiresAt, expected);
+  const japanYear = new Date(Date.now() + 9 * 3600000).getUTCFullYear();
+  assert.equal(rule.expiresAt, Date.UTC(japanYear, 9, 29, 4, 59));
+});
+
+test("合购时间只读本活动，支持多语言嵌套日期，过期日期不自动延长一年", () => {
+  const html = "<h3 class='cp_date'><b>2023/11/05</b> 13:59 (JST) 截止</h3>";
+  assert.equal(campaignEndFromHtml(html,{products:[{discount_end_date:"2099-12-31 23:59:00"}]}),
+    Date.UTC(2023,10,5,4,59));
+  assert.equal(campaignEndFromHtml("",{bulkbuy_end:"2099-01-01 10:00:00"}),Date.UTC(2099,0,1,1));
+  assert.equal(campaignEndFromHtml("截止 2027/02/30 13:59"),null);
+  assert.equal(campaignEndFromHtml("截止 2027/02/28 13:59"),Date.UTC(2027,1,28,4,59));
+  assert.equal(campaignPageIsClosed(RATE_CAMPAIGN_HTML+"<div>他作品 販売終了</div>"),false);
+});
+
+test("多段活动配置依编号匹配，不能猜门槛或借用侧栏折扣", () => {
+  const other=`<script>window['old_product'] = {"per_item":2,"discount_rate":90,"bulkbuy_key":"other"};</script>`;
+  const match=other+RATE_CAMPAIGN_HTML.replace('"per_item":3','"per_items":3');
+  assert.equal(bulkRuleFromHtml(match,"demo-rate").discountRate,30);
+  assert.equal(bulkRuleFromHtml(match,"missing"),null);
+  assert.equal(bulkRuleFromHtml(`<link rel="canonical" href="/girls/campaign/bulkbuy/=/key/other/">`+match,"demo-rate"),null);
+  const unknown=`<script>window['x_product'] = {"discount_rate":20,"bulkbuy_key":"K"};</script>`;
+  assert.equal(bulkRuleFromHtml(unknown+"<div>3件商品 80%OFF</div>","K"),null);
 });
 
 test("比例型活动解析保持不变", () => {

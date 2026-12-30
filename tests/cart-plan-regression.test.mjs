@@ -227,6 +227,19 @@ test("作品带活动标记但规则未知时阻止虚构可行分单", async ()
   assert.equal(result.currentBestTotal,null);
   assert.ok(result.limitations[0].includes("RJ100001"));
   assert.ok(result.limitations[0].includes("活动请求未成功"));
+  const named = await api.calculateCartPlans([product("RJ100001",1000,{title:"夏日列车",bulkbuyKey:"UNKNOWN"})],[]);
+  assert.match(named.limitations[0], /夏日列车/);
+  assert.doesNotMatch(named.limitations[0], /RJ100001/);
+});
+
+test("官网只有合购对象标记时提示缺失编号，有普通直降的作品可独立计算", async () => {
+  sandbox.rules = new Map();
+  const work=product("RJ100004",800,{title:"夏日列车",officialPrice:1000,bulkbuyKey:""});
+  const marked=await api.calculateCartPlans([{...work,bulkbuyMarked:true}],[]);
+  assert.equal(marked.blocked,true);
+  assert.match(marked.limitations[0],/夏日列车的合购编号未读到/);
+  const regular=await api.calculateCartPlans([work],[]);
+  assert.equal(regular.currentBestTotal,800);
 });
 
 test("已确认结束的活动可按普通平台现价规划", async () => {

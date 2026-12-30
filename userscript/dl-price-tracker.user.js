@@ -95,7 +95,6 @@
   const DEAL_PLANNER_MAX_ITEMS = 12;
   const DEAL_PLANNER_MAX_COUPONS = 8;
   const DLSITE_COUPON_API_PATH = "/books/mypage/coupon/list/ajax";
-  const DLSITE_PRODUCT_INFO_PATH = "/maniax/product/info/ajax";
   const PRODUCT_METADATA_TTL_MS = 30 * 60 * 1000;
   const DEAL_CACHE_STORAGE_KEY = "dltracker-deal-insight-cache-v4";
   const CART_SNAPSHOT_STORAGE_KEY = "dltracker-cart-snapshot-v5";
@@ -2052,6 +2051,13 @@
     return [String(value)];
   }
 
+  function normalizeBulkbuyKey(value) {
+    if (typeof value !== "string" && typeof value !== "number") return "";
+    const key = String(value ?? "").trim();
+    return /^[a-z0-9][a-z0-9_-]{0,159}$/i.test(key) && !/^(?:0|null|undefined|false)$/i.test(key)
+      ? key : "";
+  }
+
   function dealPlainText(value) {
     return String(value || "")
       .replace(/<br\s*\/?>/gi, "\n")
@@ -2741,6 +2747,7 @@
           String(item?.id || "").toUpperCase(),
           Math.max(0, dealNumber(item?.price)),
           String(item?.bulkbuyKey || ""),
+          Boolean(item?.bulkbuyMarked),
         ])
         .sort((a, b) => a[0].localeCompare(b[0])),
     );
@@ -3089,7 +3096,7 @@
       siteId: String(raw?.site_id || location.pathname.split("/")[1] || ""),
       workType: String(raw?.work_type || ""),
       customGenres: dealTokens(raw?.custom_genres),
-      bulkbuyKey: String(raw?.bulkbuy_key || ""),
+      bulkbuyKey: normalizeBulkbuyKey(raw?.bulkbuy_key),
       alternateIds: dealTokens([
         translationInfo?.parent_workno,
         translationInfo?.original_workno,
@@ -3123,7 +3130,7 @@
     // 无限滚动会在同一 URL 下追加作品；每次只读未缓存的下一批。
     const batch = missing.slice(0, MAX_PRODUCT_METADATA_BATCH);
 
-    const url = new URL(DLSITE_PRODUCT_INFO_PATH, location.origin);
+    const url = new URL(`/${dealStoreSection()}/product/info/ajax`, location.origin);
     url.searchParams.set("product_id", batch.join(","));
     try {
       const text = await fetchSameOriginText(url, "作品信息接口", {
@@ -4346,6 +4353,7 @@
       ...metadata,
       ...item,
       id: String(item.id).toUpperCase(),
+      bulkbuyKey: normalizeBulkbuyKey(item.bulkbuyKey) || normalizeBulkbuyKey(metadata.bulkbuyKey),
       price: itemPriceKnown ? item.price : metadataPriceKnown ? metadata.price : 0,
       priceKnown: itemPriceKnown || metadataPriceKnown,
       // 购物车 DOM 缺少原价时会以当前价占位；结构化接口的
@@ -4461,7 +4469,7 @@
       done += 1;
       const product = previous?.product;
       if (!product?.id) continue;
-      const usableCoupons = previous.partial
+      const usableCoupons = previous.partialReasons?.includes("metadata")
         ? coupons.filter((coupon) =>
             ["payment", "id_all"].includes(coupon.conditionType) &&
             (!coupon.maxPrice || product.price > 0))
@@ -5131,6 +5139,22 @@
     return Boolean(owner.hidden && !trackerFiltered);
   }
 
+  function cartBulkInfoFromNode(node) {
+    const names = ["data-bulkbuy_key", "data-bulkbuy-key"];
+    for (const name of names) {
+      const key = normalizeBulkbuyKey(node.getAttribute(name));
+      if (key) return { bulkbuyKey: key };
+    }
+    for (const name of names) {
+      const key = normalizeBulkbuyKey(node.querySelector(`[${name}]`)?.getAttribute(name));
+      if (key) return { bulkbuyKey: key };
+    }
+    // 部分「稍后再买」行只有官网的合购对象标记，编号需要用同一商品的接口数据补齐。
+    return { bulkbuyKey: "", bulkbuyMarked: Boolean(node.querySelector(
+      "span.type_matome.__target, .n_work_item > .__matome_label span.type_matome",
+    )) };
+  }
+
   function cartProductsFromRoot(root, area = "active") {
     const nodes = root.querySelectorAll([
       "li.cart_list_item._cart_items",
@@ -5162,7 +5186,7 @@
         priceKnown: Number.isFinite(price),
         officialPrice: cartRegularPriceFromNode(node) ?? price,
         cnyPrice: Number.isFinite(cnyPrice) ? cnyPrice : 0,
-        bulkbuyKey: node.getAttribute("data-bulkbuy_key") || "",
+        ...cartBulkInfoFromNode(node),
       });
     }
     return products;
@@ -5599,81 +5623,73 @@
   // 站点段优先取当前页面的真实站点（maniax/girls/bl/soft…），非站点页
   // （mypage、cart、campaign 等）回退到作品自己的 site_id。
   const CAMPAIGN_SITE_SECTIONS = new Set([
-    "maniax", "girls", "bl", "soft", "comipo", "pro", "dlaf", "ai", "book",
+    "home", "maniax", "girls", "bl", "soft", "comipo", "pro", "dlaf", "ai", "book",
   ]);
 
-  function dealCampaignPath(product, key) {
+  function dealStoreSection(product) {
     const currentSection = String(
       location.pathname.split("/").filter(Boolean)[0] || "",
     ).replace(/-touch$/i, "");
     const productSection = String(product?.siteId || "")
       .replace(/-touch$/i, "");
-    const section = CAMPAIGN_SITE_SECTIONS.has(currentSection)
+    return CAMPAIGN_SITE_SECTIONS.has(currentSection)
       ? currentSection
       : CAMPAIGN_SITE_SECTIONS.has(productSection)
         ? productSection
         : "maniax";
+  }
+
+  function dealCampaignPath(product, key) {
+    const section = dealStoreSection(product);
     return `/${section}/campaign/bulkbuy/=/key/${encodeURIComponent(key)}/`;
   }
 
   // <campaign-time-core>
+  function campaignTime(value) {
+    // 仅有日期时无法判断具体开始或结束时刻。无时区的官网时间按日本时间解析。
+    if (!/^(?:\d{10}|\d{13}|20\d\d[-/]\d{1,2}[-/]\d{1,2}[ T]\d{1,2}:\d{2}.*)$/.test(String(value ?? "").trim())) return null;
+    const time = dealDateMillis(value);
+    return time > 0 ? time : null;
+  }
+
   function campaignEndFromEmbedded(embedded) {
     if (!embedded || typeof embedded !== "object") return null;
-    const candidates = [];
-    const visit = (value, path = "") => {
-      if (!value || typeof value !== "object") return;
-      for (const [key, child] of Object.entries(value)) {
-        const nextPath = `${path}.${key}`;
-        if (/(?:end|finish|limit).*(?:date|time|at)|period_end|end_date/i.test(nextPath)) {
-          candidates.push(child);
-        }
-        if (child && typeof child === "object") visit(child, nextPath);
+    // products 里的单品直降期限与整场合购无关。
+    for (const data of [embedded, embedded.campaign, embedded.bulkbuy]) {
+      if (!data || typeof data !== "object") continue;
+      for (const field of ["bulkbuy_end", "period_end", "end_date", "endDate", "end_time",
+        "end_at", "ends_at", "finish_date", "limit_date", "campaign_end_date"]) {
+        const parsed = campaignTime(data[field]);
+        if (parsed) return parsed;
       }
-    };
-    visit(embedded);
-    for (const value of candidates) {
-      if (typeof value === "string" &&
-        /^\s*20\d{2}[-\/]\d{1,2}[-\/]\d{1,2}\s*$/.test(value)) continue;
-      const parsed = dealDateMillis(value);
-      if (typeof parsed === "number" && parsed > 0) return parsed;
     }
     return null;
+  }
+
+  function campaignDateFromMatch(match) {
+    if (!match) return null;
+    const [, year, month, day, hour, minute] = match.map(Number);
+    if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59) return null;
+    const now = new Date(Date.now() + 9 * 3600000);
+    // 只在年末看到次年一月的短日期时跨年，避免旧活动过期后自动顺延一年。
+    const nextYear = !year && now.getUTCMonth() === 11 && month === 1;
+    const japanTime = new Date(Date.UTC(year || now.getUTCFullYear() + Number(nextYear),
+      month - 1, day, hour, minute));
+    return japanTime.getUTCDate() === day ? japanTime.getTime() - 9 * 3600000 : null;
   }
 
   // 活动页头部常见写法：「10/29 (木) 13:59まで」，日期在时间之前，
   // 与「終了 10/29 13:59」的语序相反，需要单独识别。
   function campaignEndFromTrailingDate(html) {
     const scoped = String(html || "").match(
-      /class="[^"]*cp_date[^"]*"[^>]*>([\s\S]{0,160}?)</i,
+      /<(\w+)\b[^>]*class=["'][^"']*\bcp_date\b[^"']*["'][^>]*>([\s\S]{0,320}?)<\/\1\s*>/i,
     );
     // 只认活动页头部的截止时间，避免抓到页脚其他活动的日期。
-    const texts = scoped ? [dealPlainText(scoped[1])] : [];
-    const pattern = /(\d{1,2})[\/月](\d{1,2})(?:日)?\s*(?:\([^)]{1,12}\))?\s*(\d{1,2}):(\d{2})\s*(?:まで|迄)/;
-    for (const text of texts) {
-      const matched = text.match(pattern);
-      if (!matched) continue;
-      const now = new Date();
-      let result = new Date(Date.UTC(
-        now.getFullYear(),
-        Number(matched[1]) - 1,
-        Number(matched[2]),
-        Number(matched[3]) - 9,
-        Number(matched[4]),
-        0,
-      ));
-      if (result.getTime() < Date.now() - 24 * 60 * 60 * 1000) {
-        result = new Date(Date.UTC(
-          now.getFullYear() + 1,
-          Number(matched[1]) - 1,
-          Number(matched[2]),
-          Number(matched[3]) - 9,
-          Number(matched[4]),
-          0,
-        ));
-      }
-      return result.getTime();
-    }
-    return null;
+    if (!scoped) return null;
+    const matched = dealPlainText(scoped[2]).match(
+      /(?:(20\d{2})[\/年-])?(\d{1,2})[\/月-](\d{1,2})(?:日)?\s*(?:[（(][^）)]{1,12}[）)])?\s*(\d{1,2}):(\d{2})\s*(?:\(JST\)\s*)?(?:まで|迄|截止|结束|結束|까지|$)/i,
+    );
+    return campaignDateFromMatch(matched);
   }
 
   function campaignEndFromHtml(html, embedded = null) {
@@ -5681,43 +5697,10 @@
     if (structured) return structured;
     const trailing = campaignEndFromTrailingDate(html);
     if (trailing) return trailing;
-    const labelled = String(html || "").match(
-      /(?:end_date|endDate|period_end|終了|截止|结束|까지|まで)[\s\S]{0,160}?(20\d{2})[\/-年](\d{1,2})[\/-月](\d{1,2})(?:日)?(?:[^\d]{0,12}(\d{1,2}):(\d{2}))?/i,
-    );
-    if (labelled?.[4] && labelled?.[5]) {
-      return Date.UTC(
-        Number(labelled[1]),
-        Number(labelled[2]) - 1,
-        Number(labelled[3]),
-        Number(labelled[4]) - 9,
-        Number(labelled[5]),
-        0,
-      );
-    }
-    const short = dealPlainText(html).match(
-      /(?:終了|截止|结束|까지|まで)[^\n]{0,80}?(\d{1,2})[\/-月](\d{1,2})(?:日)?(?:[^\d]{0,12}(\d{1,2}):(\d{2}))?/i,
-    );
-    if (!short?.[3] || !short?.[4]) return null;
-    const now = new Date();
-    let result = new Date(Date.UTC(
-      now.getFullYear(),
-      Number(short[1]) - 1,
-      Number(short[2]),
-      Number(short[3]) - 9,
-      Number(short[4]),
-      0,
+    const text = dealPlainText(String(html || "").replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ""));
+    return campaignDateFromMatch(text.match(
+      /(?:終了|截止|结束|結束|까지|まで)[^\d]{0,20}(?:(20\d{2})[\/年-])?(\d{1,2})[\/月-](\d{1,2})(?:日)?[^\d]{0,12}(\d{1,2}):(\d{2})/i,
     ));
-    if (result.getTime() < Date.now() - 24 * 60 * 60 * 1000) {
-      result = new Date(Date.UTC(
-        now.getFullYear() + 1,
-        Number(short[1]) - 1,
-        Number(short[2]),
-        Number(short[3]) - 9,
-        Number(short[4]),
-        0,
-      ));
-    }
-    return result.getTime();
   }
   // 定额型活动的「N件X円」只写在活动页标题/主文案里，配置对象没有金额字段。
   function bulkRuleBundleHint(html) {
@@ -5743,39 +5726,39 @@
   }
 
   function campaignPageIsClosed(html) {
-    return /キャンペーン(?:は)?終了|このキャンペーンは終了|終了しました|期間終了|販売終了|campaign (?:is )?closed|campaign ended/i.test(
-      String(html || ""),
-    );
+    const text = dealPlainText(String(html || "").replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ""));
+    return /(?:キャンペーン|まとめ買い)(?:は|の期間は)?\s*終了|(?:本|此)?活动已结束|活動已結束|campaign (?:is )?(?:closed|ended)/i.test(text);
   }
 
   // 活动页 HTML → 规则。比例型看 discount_rate，定额型看「3本999円」文案。
   function bulkRuleFromHtml(html, key) {
     const page = String(html || "");
-    const objectMatch = page.match(
-      /window\[[^\]]*?_product[^\]]*\]\s*=\s*(\{[\s\S]*?\})\s*;/i,
-    );
+    const canonical = page.match(/<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i);
+    const pageKey = canonical?.[1].match(/\/campaign\/bulkbuy\/=\/key\/([\w-]+)/i)?.[1];
+    if (pageKey && pageKey !== key) return null;
     let embedded = null;
-    if (objectMatch) {
-      try { embedded = JSON.parse(objectMatch[1]); } catch { /* noop */ }
+    for (const match of page.matchAll(/window\[[^\]]*?_product[^\]]*\]\s*=\s*(\{[\s\S]*?\})\s*;/gi)) {
+      let data;
+      try { data = JSON.parse(match[1]); } catch { continue; }
+      if (data?.bulkbuy_key === key) {
+        embedded = data;
+        break;
+      }
+      if (!data?.bulkbuy_key && pageKey === key && data?.type) embedded = data;
     }
-    const embeddedKey = String(embedded?.bulkbuy_key || "");
-    if (embeddedKey && key && embeddedKey !== key) return null;
-    // 只有真正的活动页才解析文案，避免错误跳转到首页时抓到首页横幅。
-    const canonical = page.match(/<link[^>]+rel="canonical"[^>]+href="([^"]+)"/i);
-    if (!embedded && !(canonical && /campaign\//i.test(canonical[1]))) {
-      return null;
-    }
-    const titleMatch = dealPlainText(page).match(/(\d+)\s*(?:作品|本|件).*?(\d+)\s*%/i);
+    if (!embedded && pageKey !== key) return null;
+    // 只读当前活动的主文案，避免把推荐商品的直降幅度当成合购规则。
+    const heading = page.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || "";
+    const titleMatch = dealPlainText(heading).match(/(\d+)\s*(?:作品|本|件)[^\d]{0,12}(\d+)\s*[%％]/i);
     const discountRate = dealNumber(
       embedded?.discount_rate,
-      titleMatch ? dealNumber(titleMatch[2]) : 0,
+      titleMatch && embedded?.type !== "fix" ? dealNumber(titleMatch[2]) : 0,
     );
-    let minCount = Math.max(1, Math.round(dealNumber(
-      embedded?.per_item,
-      titleMatch ? dealNumber(titleMatch[1]) : 3,
-    )));
+    if (discountRate < 0 || discountRate > 100) return null;
     const bundleHint = discountRate > 0 ? null : bulkRuleBundleHint(page);
-    if (bundleHint && !embedded?.per_item) minCount = bundleHint.count;
+    const minCount = dealNumber(embedded?.per_item ?? embedded?.per_items ??
+      bundleHint?.count ?? titleMatch?.[1]);
+    if (!Number.isInteger(minCount) || minCount < 1 || (bundleHint && minCount !== bundleHint.count)) return null;
     const kind = discountRate > 0 ? "rate" : bundleHint ? "fix" : "";
     if (!kind) return null;
     if (kind === "fix" && minCount < 2) return null;
@@ -5785,6 +5768,7 @@
       discountRate: kind === "rate" ? discountRate : 0,
       fixedTotal: kind === "fix" ? bundleHint.total : 0,
       minCount,
+      startsAt: campaignTime(embedded?.bulkbuy_start ?? embedded?.start_date),
       expiresAt: campaignEndFromHtml(page, embedded),
     };
   }
@@ -5809,7 +5793,7 @@
   }
 
   function bulkRuleIsActive(rule, now = Date.now()) {
-    if (!rule || rule.unavailable) return false;
+    if (!rule || rule.unavailable || rule.startsAt > now) return false;
     const expiresAt = Number(rule.expiresAt);
     // 无法解析到结束时间的页面，不能当作“永久有效”。宁可漏报正在进行的活动，
     // 也不要把已结束的活动误判为进行中（旧活动页残留折扣文案时尤其危险）。
@@ -5820,6 +5804,10 @@
   function bulkRuleRefreshAfter(rule) {
     const fetchedAt = Number(rule?.fetchedAt);
     if (Number.isFinite(fetchedAt) && fetchedAt > 0) {
+      // 旧版本把缺少截止时刻的规则也缓存了整天。
+      if (!rule.unavailable && "expiresAt" in rule && !(rule.expiresAt > 0)) {
+        return fetchedAt + BULK_RULE_RETRY_INTERVAL_MS;
+      }
       const ttl = Number(rule?.ttlMs);
       return fetchedAt + (Number.isFinite(ttl) && ttl > 0
         ? ttl
@@ -5829,50 +5817,85 @@
   }
 
   function cachedBulkRuleDecision(rule, now = Date.now()) {
-    if (!rule || bulkRuleRefreshAfter(rule) <= now) return undefined;
+    if (!rule || !(bulkRuleRefreshAfter(rule) > now)) return undefined;
     if (rule.unavailable) return null;
     return bulkRuleIsActive(rule, now) ? rule : null;
   }
+
+  function bulkRuleIssue(cached, now = Date.now()) {
+    if (bulkRuleRefreshAfter(cached) > now) {
+      if (["ended", "upcoming"].includes(cached.inactiveReason) ||
+          (!cached.unavailable && cached.expiresAt > 0 && cached.expiresAt <= now)) return "";
+      if (cached.inactiveReason === "request-failed") return "活动请求未成功";
+      if (cached.inactiveReason === "missing-time" ||
+          (!cached.unavailable && !cached.expiresAt)) return "合购截止时间未确认";
+    }
+    return "合购规则未读全";
+  }
   // </campaign-time-core>
 
+  // 部分合购在开始前已有编号，活动页却暂时跳转到结束页。只核对同一商品、同一活动的时间。
+  async function officialCampaignPeriod(product, key) {
+    const id = String(product?.id || "").toUpperCase();
+    if (!/^[RBV]J\d{6,10}$/.test(id) || requestSessionStopped()) return null;
+    const url = new URL(`/${dealStoreSection(product)}/api/=/product.json`, location.origin);
+    url.searchParams.set("workno", id);
+    const text = await fetchSameOriginText(url, "合购时间", { anonymous: true });
+    if (/^\s*</.test(text)) {
+      stopRequestSession("deal", "合购时间接口返回网页");
+      throw new Error("合购时间接口未返回作品资料");
+    }
+    const rows = JSON.parse(text);
+    const work = Array.isArray(rows) && rows.find((item) =>
+      item?.workno === id && item.bulkbuy_key === key);
+    if (!work) return null;
+    const startsAt = campaignTime(work.bulkbuy_start);
+    const expiresAt = campaignTime(work.bulkbuy_end);
+    if (startsAt && expiresAt && startsAt >= expiresAt) return null;
+    return { startsAt, expiresAt, active: work.is_bulkbuy === true };
+  }
+
   async function ensureBulkRule(product) {
-    const key = String(product?.bulkbuyKey || "");
+    const key = normalizeBulkbuyKey(product?.bulkbuyKey);
     if (!key) return null;
     const cache = loadDealCache();
     const cached = cache.bulkRules[key];
     const cachedDecision = cachedBulkRuleDecision(cached);
     if (cachedDecision !== undefined) return cachedDecision;
-    let html = null;
+    if (requestSessionStopped()) return null;
+    const unavailable = (inactiveReason, ttlMs = BULK_RULE_RETRY_INTERVAL_MS, fetchedAt = Date.now()) => {
+      cache.bulkRules[key] = { key, unavailable: true, inactiveReason,
+        fetchedAt, ttlMs, cacheUntil: fetchedAt + ttlMs };
+      saveDealCache(cache);
+      return null;
+    };
     try {
-      html = await fetchSameOriginText(
+      const html = await fetchSameOriginText(
         new URL(dealCampaignPath(product, key), location.origin),
         "多件活动页",
       );
-      const fetchedAt = Date.now();
       const closed = campaignPageIsClosed(html);
       const parsed = bulkRuleFromHtml(html, key);
-      // 结束页即使还能解析出折扣文案（历史页面残留），也必须判为不可用。
-      // closed 检查之前只在 !parsed 分支里跑，导致“已结束但页面仍渲染折扣”的活动
-      // 被误判为进行中——这正是“活动早结束却一直显示”的根因。
-      if (!parsed || closed) {
-        // 结束页与结构未知页都写负缓存：结束页 24 小时，结构未知页短期退避，
-        // 避免同一活动页在每次重算时被反复请求。
-        const ttlMs = closed
-          ? BULK_RULE_REFRESH_INTERVAL_MS
-          : BULK_RULE_RETRY_INTERVAL_MS;
-        cache.bulkRules[key] = {
-          key,
-          unavailable: true,
-          inactiveReason: closed ? "ended" : "unrecognized",
-          fetchedAt,
-          ttlMs,
-          cacheUntil: fetchedAt + ttlMs,
-        };
-        saveDealCache(cache);
-        return null;
+      const period = closed || !parsed?.expiresAt
+        ? await officialCampaignPeriod(product, key) : null;
+      const fetchedAt = Date.now();
+      const startsAt = period?.startsAt || parsed?.startsAt;
+      if (startsAt > fetchedAt) {
+        return unavailable("upcoming", Math.min(BULK_RULE_REFRESH_INTERVAL_MS, startsAt - fetchedAt), fetchedAt);
       }
+      if (period?.expiresAt && period.expiresAt <= fetchedAt) {
+        return unavailable("ended", BULK_RULE_REFRESH_INTERVAL_MS);
+      }
+      if (closed) {
+        if (period?.active) return unavailable("unrecognized");
+        return unavailable("ended", BULK_RULE_REFRESH_INTERVAL_MS);
+      }
+      if (!parsed) return unavailable("unrecognized");
+      const expiresAt = parsed.expiresAt || (period?.active && period.expiresAt);
+      if (!expiresAt) return unavailable("missing-time");
       const rule = {
         ...parsed,
+        expiresAt,
         fetchedAt,
         ttlMs: BULK_RULE_REFRESH_INTERVAL_MS,
         // 活动有效性由 expiresAt 判断；无论何时结束，同一活动页 24 小时内不再请求。
@@ -5883,12 +5906,7 @@
       return bulkRuleIsActive(rule) ? rule : null;
     } catch (error) {
       console.warn(`[${APP_NAME}] bulkbuy rule failed:`, error);
-      const fetchedAt = Date.now();
-      cache.bulkRules[key] = { key, unavailable: true, inactiveReason: "request-failed",
-        fetchedAt, ttlMs: BULK_RULE_RETRY_INTERVAL_MS,
-        cacheUntil: fetchedAt + BULK_RULE_RETRY_INTERVAL_MS };
-      saveDealCache(cache);
-      return null;
+      return unavailable("request-failed");
     }
   }
 
@@ -5990,7 +6008,7 @@
       const cartItem = cartPage && isRenderableCartItem(node);
       const cartRecommendation = cartPage && isCartRecommendationCard(node);
       if (cartPage && !cartItem && !cartRecommendation) return;
-      const id = productIdFromNode(node);
+      const id = cartItem ? extractRjCodeFromCartItem(node) : productIdFromNode(node);
       if (!id ||
         id === currentId ||
         cards.some((entry) => entry.id === id &&
@@ -6961,7 +6979,7 @@
       siteId: location.pathname.split("/").filter(Boolean)[0] || "",
       workType: ga?.getAttribute("data-work_type") || ga?.getAttribute("data-work-type") || "",
       customGenres: [],
-      bulkbuyKey: bulkMatch ? decodeURIComponent(bulkMatch[1]) : "",
+      bulkbuyKey: bulkMatch ? normalizeBulkbuyKey(bulkMatch[1]) : "",
       alternateIds: [],
     };
   }
@@ -7330,18 +7348,14 @@
         attemptedKeys?.add(key);
         const insightRule = dealInsightById.get(
           String(product.id || "").toUpperCase())?.bulkRule;
-        const rule = bulkRuleIsActive(insightRule) ? insightRule : await ensureBulkRule(product);
+        const rule = insightRule?.key === key && bulkRuleIsActive(insightRule)
+          ? insightRule : await ensureBulkRule(product);
         if (rule && bulkRuleIsActive(rule)) {
           rules.set(key, rule);
         } else {
-          const cached = loadDealCache().bulkRules[key];
-          const fresh = bulkRuleRefreshAfter(cached) > Date.now();
-          const expiry = Number(cached?.expiresAt);
-          const confirmedEnded = fresh && (cached?.inactiveReason === "ended" ||
-            (!cached?.unavailable && Number.isFinite(expiry) && expiry > 0 && expiry <= Date.now()));
-          if (confirmedEnded) rules.inactiveKeys.add(key);
-          else rules.unknownReasons.set(key, cached?.inactiveReason === "request-failed"
-            ? "活动请求未成功" : "活动规则或结束时间尚未确认");
+          const issue = bulkRuleIssue(loadDealCache().bulkRules[key]);
+          if (issue) rules.unknownReasons.set(key, issue);
+          else rules.inactiveKeys.add(key);
         }
         finished += 1;
         onProgress?.(finished, queue.length);
@@ -7481,16 +7495,16 @@
     const unresolvedActivities = new Map();
     for (const product of active) {
       const key = String(product.bulkbuyKey || "");
-      if (key && !rules.has(key) && !rules.inactiveKeys?.has(key)) {
+      if ((!key && product.bulkbuyMarked) || (key && !rules.has(key) && !rules.inactiveKeys?.has(key))) {
         if (!unresolvedActivities.has(key)) unresolvedActivities.set(key, []);
-        unresolvedActivities.get(key).push(product.id);
+        unresolvedActivities.get(key).push(product.title || product.id);
       }
     }
     if (unresolvedActivities.size) return { empty: false, blocked: true, exact: false,
       products: active, rules, currentPlan: null, orderPlans: [], currentBestTotal: null,
       optimality: "unavailable", excludedCouponCount: 0,
-      limitations: [...unresolvedActivities].map(([key, ids]) =>
-        `${ids.join("、")}：${rules.unknownReasons?.get(key) || "多件活动规则尚未确认"}（${key}），暂不生成购买清单`) };
+      limitations: [...unresolvedActivities].map(([key, titles]) =>
+        `${titles.join("、")}的${key ? rules.unknownReasons?.get(key) || "合购规则尚未确认" : "合购编号未读到"}，暂不生成购买清单`) };
     const items = plannerItemsFromProducts(active, rules, false);
     const plannerCoupons = pruneDominatedPlannerCoupons(
       plannerCouponsFromDeals(coupons, active, false),
@@ -9274,6 +9288,7 @@
         bulkRule: insight.bulkRule,
         cart: activeCartFingerprint(insight.cartProducts || []),
         partial: insight.partial,
+        activityIssue: insight.activityIssue,
         partialReasons: insight.partialReasons,
       } : null,
     });
@@ -9287,23 +9302,15 @@
     const id = String(record?.rjCode || insight?.product?.id || "").toUpperCase();
     if (id) card.dataset.productId = id;
     const product = insight?.product;
-    const current = product?.priceKnown === false ? undefined
-      : safeNumber(product?.price) ?? safeNumber(record?.currentPrice);
     const sameLanguage = isSameLanguageHistoryRecord(record, product);
     const lowest = sameLanguage ? safeNumber(record?.lowestPrice) : undefined;
     const discounted = Number.isFinite(lowest) && hasEffectiveDiscount(record);
-    // 标签保留原有显示来源；颜色只以官网现价判断，沿用原版橙色史低框。
+    // 官网已有现价。这里只补充同语言历史，橙色仍以官网现价判断。
     const atLowest = isRecordNewLowest(record, comparisonProduct?.price, comparisonProduct);
-    if (Number.isFinite(current)) {
-      const chip = document.createElement("span");
-      chip.className = "dltracker-chip dltracker-chip-current";
-      chip.textContent = `当前 ${toYen(current)}`;
-      card.appendChild(chip);
-    }
     const history = document.createElement("button");
     history.type = "button";
     history.className = `dltracker-chip dltracker-history-chip ${discounted
-      ? atLowest ? "dltracker-chip-hot" : "dltracker-chip-normal" : "dltracker-chip-current"}`;
+      ? atLowest ? "dltracker-chip-hot" : "dltracker-chip-normal" : "dltracker-chip-neutral"}`;
     const label = document.createElement("span");
     label.className = "dltracker-chip-text";
     label.textContent = discounted ? `史低 ${toYen(lowest)}`
@@ -9313,7 +9320,7 @@
             : loading ? "史低读取中…" : "暂无史低数据";
     history.appendChild(label);
     if (discounted || (Number.isFinite(lowest) && record?.historyStale)) {
-      const rate = discounted ? historyPricePresentation(record, current, product).rate : null;
+      const rate = discounted ? historyPricePresentation(record, comparisonProduct?.price, product).rate : null;
       if ((Number.isFinite(rate) && rate > 0) || record?.historyStale) {
         const off = document.createElement("span");
         off.className = "dltracker-off-badge";
@@ -13905,12 +13912,28 @@
     if (owner && owner !== host) ensureCartPriceRenderHost(owner).replaceChildren(compact);
     else card.appendChild(compact);
     if (insight) appendCartActivityTable(card, insight);
+    if (insight?.activityIssue) {
+      const notice = document.createElement("div");
+      notice.className = "dltracker-deal-partial";
+      notice.textContent = insight.activityIssue;
+      if (insight.product.bulkbuyKey) {
+        const link = document.createElement("a");
+        link.href = dealCampaignPath(insight.product, insight.product.bulkbuyKey);
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = "查看官网活动";
+        notice.append(" · ", link);
+      }
+      card.appendChild(notice);
+    }
     if (insight && isCouponDetailsEnabled()) {
       appendCartCouponTable(card, insight);
-      if (insight.partial) {
+      const reasons = insight.activityIssue
+        ? insight.partialReasons.filter((key) => key !== "activity") : insight.partialReasons;
+      if (insight.partial && (!insight.activityIssue || reasons.length)) {
         const partial = document.createElement("div");
         partial.className = "dltracker-deal-partial";
-        applyPartialReasonText(partial, insight);
+        applyPartialReasonText(partial, { partialReasons: reasons });
         card.appendChild(partial);
       }
     }
@@ -14004,13 +14027,21 @@
         ? latestDealContext.partialReasons
         : []),
     ]);
-    if (product?.bulkbuyKey && !bulkRule) reasonSet.add("activity");
+    reasonSet.delete("activity");
+    let activityIssue = "";
+    if (product?.bulkbuyKey && !bulkRule) {
+      activityIssue = bulkRuleIssue(loadDealCache().bulkRules[product.bulkbuyKey]);
+    } else if (!product?.bulkbuyKey && product?.bulkbuyMarked) {
+      activityIssue = "合购编号未读到";
+    }
+    if (activityIssue) reasonSet.add("activity");
     if (product?.priceKnown === false) reasonSet.add("metadata");
     const insight = {
       product,
       couponOptions: options,
       cartProducts,
       bulkRule,
+      activityIssue,
       bestReach,
       singleBuyOptimal: isSingleBuyOptimal(product, options, bulkRule, bestReach),
       partial: reasonSet.size > 0,
@@ -14071,8 +14102,12 @@
       };
       // 购物车会原位更新金额，元数据缓存可能仍是旧价。已确认的原生
       // 日元价用于本行和整车分析；人民币换算仍保留同次接口价格对。
-      if (cartItem && priceKnown) {
-        product = enrichCartSnapshotItem({ ...product, price: domPrice, priceKnown: true }, metadata);
+      if (cartItem) {
+        product = enrichCartSnapshotItem({
+          ...product,
+          ...(priceKnown ? { price: domPrice, priceKnown: true } : {}),
+          ...cartBulkInfoFromNode(node),
+        }, metadata);
       }
       const partial = !metadata.has(id);
       const partialReasons = partial ? ["metadata"] : [];
@@ -14105,7 +14140,7 @@
     }
     // 先串行读取同源活动页并完成全部卡片的本地分析，再并行补全 DLwatcher 史低。
     // 这样不会增加 DLsite 的同源并发访问，也不会让一张慢卡片堵住整个列表。
-    const browseBulkRules = await preloadBrowseBulkRules([...metadata.values()]);
+    const browseBulkRules = await preloadBrowseBulkRules(preparedCards.map((card) => card.product));
     await Promise.all(preparedCards.map(async (card) => {
       try {
         const bulkbuyKey = String(card.product.bulkbuyKey || "");
@@ -14340,7 +14375,7 @@
   }
 
   async function fetchCartProductMetadata(items) {
-    const url = new URL(DLSITE_PRODUCT_INFO_PATH, location.origin);
+    const url = new URL(`/${dealStoreSection()}/product/info/ajax`, location.origin);
     url.searchParams.set("product_id", items.map((item) => item.id).join(","));
     const response = await fetch(url, {
       credentials: "same-origin",
@@ -14468,9 +14503,7 @@
           typeof originPrice === "number" ? originPrice : parseYenFromCartText(item),
         setPrice:
           typeof detectedSetPrice === "number" ? detectedSetPrice : null,
-        setGroup:
-          cartItemAttribute(item, ["data-bulkbuy_key", "data-bulkbuy-key"]) ||
-          "",
+        setGroup: cartBulkInfoFromNode(item).bulkbuyKey,
         setMinCount: 3,
       };
       const override = itemOverrides[id];
@@ -14914,8 +14947,16 @@
   function selectedPlanFingerprint(products) {
     return JSON.stringify((products || []).map((product) => [
       String(product.id).toUpperCase(), product.price, product.officialPrice,
-      product.bulkbuyKey, product.siteId, product.workType,
+      product.bulkbuyKey, Boolean(product.bulkbuyMarked), product.siteId, product.workType,
     ]).sort((a, b) => a[0].localeCompare(b[0])));
+  }
+
+  function selectedProductWithMetadata(item, product) {
+    // 用官网单件价重算分单，避免把原订单已满足的合购优惠再次扣除。
+    return {
+      ...item, ...product, id: item.id, title: product.title && product.title !== item.id ? product.title : item.title,
+      bulkbuyKey: item.bulkbuyKey || product.bulkbuyKey || "",
+    };
   }
 
   function selectedPlannerSafeUrl(value, { productId = "", parentId = "", image = false } = {}) {
@@ -15260,7 +15301,7 @@
       const usable = seeds.map((item) => {
         const product = metadata.get(item.id);
         return product && product.onSale && product.priceKnown !== false && Number.isFinite(product.price)
-          ? { ...item, ...product, id: item.id } : null;
+          ? selectedProductWithMetadata(item, product) : null;
       }).filter(Boolean);
       const candidates = await prepareSelectedPlannerProducts(usable);
       const alternativesBySelection = new Map();
@@ -15357,10 +15398,10 @@
       const products = await prepareSelectedPlannerProducts(selected.map((item) => {
         const product = metadata.get(item.id);
         if (!product || product.priceKnown === false || !Number.isFinite(product.price) || product.price < 0) {
-          throw new Error(`${item.id} 的官方价格或作品条件尚未读全，请稍后重试。`);
+          throw new Error(`${item.title || item.id} 的官方价格或作品条件尚未读全，请稍后重试。`);
         }
-        if (!product.onSale) throw new Error(`${item.id} 暂不可购买，请核对所选语言和译者商品。`);
-        return { ...item, ...product, id: item.id, title: product.title || item.title };
+        if (!product.onSale) throw new Error(`${item.title || item.id} 暂不可购买，请核对所选语言和译者商品。`);
+        return selectedProductWithMetadata(item, product);
       }));
       const couponCache = loadDealCache().coupons;
       const stale = accountKey === "account-unresolved" || !couponCache.loaded || Date.now() - Number(couponCache.fetchedAt || 0) > 60000;
@@ -17099,7 +17140,7 @@
           isRenderableCartItem(item) &&
           (!item.querySelector(`.${UI_CLASSNAME}`) ||
             !item.querySelector(".dltracker-cart-price-host .dltracker-compact-prices") ||
-            needsDealProcessing(item)),
+            needsDealProcessing(item, extractRjCodeFromCartItem(item))),
       )
     ) {
       scheduleCartBootstrap();
@@ -17342,13 +17383,6 @@
   white-space: nowrap;
 }
 
-.${UI_CLASSNAME}.dltracker-cart-inline .dltracker-chip-current {
-  width: 100%;
-  align-self: stretch;
-  justify-content: center;
-  text-align: center;
-}
-
 .${UI_CLASSNAME}.dltracker-cart-inline .dltracker-chip-normal,
 .${UI_CLASSNAME}.dltracker-cart-inline .dltracker-chip-hot {
   width: 100%;
@@ -17456,7 +17490,7 @@
   background: #d4571a;
 }
 
-.${UI_CLASSNAME} .dltracker-chip-current {
+.${UI_CLASSNAME} .dltracker-chip-neutral {
   background: #4c6379;
 }
 
@@ -19037,7 +19071,6 @@ a.dltracker-browse-analysis-frame {
   gap: 4px;
 }
 
-.${UI_CLASSNAME}.dltracker-compact-prices .dltracker-chip-current { background: #4c6379; }
 .${UI_CLASSNAME}.dltracker-compact-prices .dltracker-chip-normal { background: #2f7e49; }
 .${UI_CLASSNAME}.dltracker-compact-prices .dltracker-compact-trend { background: #2463eb; }
 .${UI_CLASSNAME}.dltracker-compact-prices .dltracker-off-badge { font-size: 11px; }
@@ -20074,11 +20107,6 @@ a.dltracker-cart-deal-frame:focus-visible {
     box-sizing: border-box;
   }
 
-  .dltracker-cart-host .${UI_CLASSNAME} .dltracker-chip-current {
-    width: 100%;
-    align-self: stretch;
-  }
-
   .dltracker-cart-host .${UI_CLASSNAME} .dltracker-chip-text {
     width: auto;
     flex: 0 0 auto;
@@ -20348,7 +20376,8 @@ a.dltracker-cart-deal-frame:focus-visible {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["class", "id", "data-cart-area", "data-area", "style"],
+      attributeFilter: ["class", "id", "data-cart-area", "data-area", "style",
+        "data-bulkbuy_key", "data-bulkbuy-key"],
     });
   }
 

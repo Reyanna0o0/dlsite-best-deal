@@ -157,7 +157,7 @@ test("真实快照沿用实际译者 SKU，助手筛选不丢选品，原站移�
   };
   vm.runInNewContext([
     "cartSkuFromSignals", "concreteCartProductId", "extractRjCodeFromCartItem",
-    "isHiddenOrRemovedCartItem", "nativePriceText", "cartProductsFromRoot", "cartSnapshotFromRoot",
+    "isHiddenOrRemovedCartItem", "nativePriceText", "normalizeBulkbuyKey", "cartBulkInfoFromNode", "cartProductsFromRoot", "cartSnapshotFromRoot",
     "normalizeSelectedPlanIds", "selectedPlannerProducts",
   ].map(functionSource).join("\n") + `
     globalThis.snapshot = cartSnapshotFromRoot;
@@ -168,6 +168,21 @@ test("真实快照沿用实际译者 SKU，助手筛选不丢选品，原站移�
   const chosen = scope.selected(snapshot, ["RJ01252880", "RJ01248673"]);
   assert.deepEqual(Array.from(chosen, (product) => product.id), ["RJ01252880", "RJ01248673"]);
   assert.equal(snapshot.active.length, 0);
+});
+
+test("合购编号识别兼容购物车属性、子节点与稍后再买仅有对象标记的行", () => {
+  const sandbox = {};
+  vm.runInNewContext(["normalizeBulkbuyKey", "cartBulkInfoFromNode"].map(functionSource).join("\n"), sandbox);
+  const row = (attributes, nested, marked = false) => ({
+    getAttribute: name => attributes[name] ?? null,
+    querySelector: selector => selector.includes("type_matome")
+      ? marked ? {} : null : { getAttribute: name => nested?.[name] ?? null },
+  });
+  const read = sandbox.cartBulkInfoFromNode;
+  assert.equal(read(row({"data-bulkbuy_key":"0","data-bulkbuy-key":"row-key"})).bulkbuyKey,"row-key");
+  assert.equal(read(row({"data-bulkbuy_key":"0"},{"data-bulkbuy_key":"nested"})).bulkbuyKey,"nested");
+  assert.equal(read(row({"data-bulkbuy_key":"0"})).bulkbuyMarked,false);
+  assert.equal(read(row({},null,true)).bulkbuyMarked,true);
 });
 
 test("诊断构建器不读取整页 HTML、Cookie 或请求头", () => {
