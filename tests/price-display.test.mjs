@@ -11,7 +11,7 @@ function fn(name) {
 }
 function load(names, globals = {}) {
   const sandbox = { ...globals };
-  vm.runInNewContext(`${[...new Set(["safeNumber", "dealNumber", "toYen", "hasEffectiveDiscount", "isSameLanguageHistoryRecord", "isRecordNewLowest", ...names])].map(fn).join("\n")}
+  vm.runInNewContext(`${[...new Set(["normalizeBulkbuyKey", "safeNumber", "dealNumber", "toYen", "hasEffectiveDiscount", "isSameLanguageHistoryRecord", "isRecordNewLowest", ...names])].map(fn).join("\n")}
     globalThis.api = { ${names.join(",")} };`, sandbox);
   return sandbox.api;
 }
@@ -131,6 +131,17 @@ test("DOM现价变化时人民币仍使用同次接口价格对，中位数抵�
   assert.equal(enrich({ id: "RJ123456", price: 0, priceKnown: false }, new Map()).priceKnown, false);
 });
 
+test("立即购买和稍后再买都能从官方作品资料补回行内缺失的合购编号", () => {
+  const { enrichCartSnapshotItem: enrich } = load(["enrichCartSnapshotItem"]);
+  const id = "RJ123456";
+  const metadata = new Map([[id, { price: 1000, bulkbuyKey: "SET-A" }]]);
+  for (const key of ["", "0", "  ", null]) {
+    assert.equal(enrich({ id, price: 750, bulkbuyKey: key }, metadata).bulkbuyKey, "SET-A");
+  }
+  assert.equal(enrich({ id, price: 750, bulkbuyKey: "cart-B" }, metadata).bulkbuyKey, "cart-B");
+  assert.equal(enrich({ id, price: 750, bulkbuyKey: "0" }, new Map()).bulkbuyKey, "");
+});
+
 test("购物车DOM缺少日元价格与真实0円明确区分", () => {
   const { cartCurrentPriceFromNode: read } = load(["cartCurrentPriceFromNode", "lastYenPriceFromText", "nativePriceText"], {
     firstElementBySelectors: (_, node) => node.priceHost,
@@ -159,7 +170,7 @@ test("详情页缺价回退不会伪造免费价格", () => {
   assert.equal(read("RJ123456").price, 0);
 });
 
-test("浏览卡和购物车只显示紧凑现价史低与趋势", () => {
+test("浏览卡和购物车保留史低与趋势，不重复官网现价", () => {
   class Element {
     constructor(tag) {
       this.tagName = tag;
@@ -204,7 +215,7 @@ test("浏览卡和购物车只显示紧凑现价史低与趋势", () => {
     const host = new Element("div");
     render(host, record, insight);
     const result = text(host);
-    assert.match(result, /当前\s+1,000円/);
+    assert.doesNotMatch(result, /当前|1,000円/);
     assert.match(result, /史低\s+900円/);
     assert.match(result, /50OFF/);
     assert.match(result, /查看价格趋势/);

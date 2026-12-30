@@ -233,7 +233,7 @@ test("购物车状态按单买、已满足和需凑单三态判定", () => {
 test("购物车结构化人民币价优先于可能含划线原价的DOM文本", () => {
   const enrichSource = functionSource("enrichCartSnapshotItem");
   const sandbox = {};
-  vm.runInNewContext(`${enrichSource}\nglobalThis.enrich = enrichCartSnapshotItem;`, sandbox);
+  vm.runInNewContext(`${functionSource("normalizeBulkbuyKey")}\n${enrichSource}\nglobalThis.enrich = enrichCartSnapshotItem;`, sandbox);
   const item = { id: "RJ123456", price: 500, cnyPrice: 21 };
   const metadata = new Map([[item.id, { price: 1000, cnyPrice: 42 }]]);
   assert.equal(sandbox.enrich(item, metadata).cnyPrice, 42);

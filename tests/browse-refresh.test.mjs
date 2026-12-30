@@ -338,7 +338,7 @@ test("浏览卡并行补全史低且账号提醒复用整页缓存快照", () =>
   const refreshSource = functionSource("refreshAllAccountReminders");
   const contextSource = functionSource("createAccountReminderContext");
   const dataSource = functionSource("accountReminderData");
-  assert.match(enhanceSource, /preloadBrowseBulkRules\(\[\.\.\.metadata\.values\(\)\]\)/);
+  assert.match(enhanceSource, /preloadBrowseBulkRules\(\s*preparedCards\.map\(\(card\) => card\.product\)/);
   assert.match(
     enhanceSource,
     /mapWithConcurrency\(\s*preparedCards\.filter\(\(card\) => !card\.failed\),\s*BROWSE_RENDER_CONCURRENCY/,
@@ -513,7 +513,7 @@ test("浏览价格靠近原生价格，优惠信息保留独立下方宿主", ()
   assert.match(renderSource, /appendCartCouponTable\(layout, insight\)/);
   assert.doesNotMatch(renderSource, /openReachDialog|凑单条件|单买可用|距史低/);
   const tags = functionSource("createCompactPriceTags");
-  assert.match(tags, /dltracker-chip-current/);
+  assert.doesNotMatch(tags, /dltracker-chip-current/);
   assert.match(tags, /dltracker-chip-normal/);
   assert.match(tags, /dltracker-off-badge/);
   assert.match(tags, /查看价格趋势/);

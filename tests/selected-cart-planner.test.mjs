@@ -84,6 +84,20 @@ test("只计算勾选作品并读取官方券，超过一分钟的券缓存会�
   assert.equal(h.root.dataset.calculating, "false");
 });
 
+test("分单按选中商品补齐活动编号，空接口值不抹掉购物车的合购标记", async () => {
+  const h = harness();
+  const [first, second] = h.products;
+  first.bulkbuyKey = "CART";
+  second.bulkbuyKey = "";
+  h.sandbox.ensureProductMetadataBatches = async () => new Map([
+    [first.id, { ...first, bulkbuyKey: "" }],
+    [second.id, { ...second, bulkbuyKey: "API" }],
+  ]);
+  h.api.saveSelectedPlanIds([first.id, second.id]);
+  await h.api.calculateSelectedCartPlan(h.root);
+  assert.deepEqual(Array.from(h.state.quoteCalls[0].items, item => item.bulkbuyKey), ["CART", "API"]);
+});
+
 test("官方券读取失败不会退回无券报价并假报最优", async () => {
   const h = harness({ ensureDealCoupons: async () => { throw new Error("HTTP 403"); } });
   h.api.saveSelectedPlanIds(["RJ01248673"]);

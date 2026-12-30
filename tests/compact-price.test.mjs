@@ -213,7 +213,9 @@ test("详情价格独立标记，读取与重绘保留原生宿主和语言按�
     officialCurrent = price;
     api.renderPriceCard(record, host);
     assert.equal(host.querySelector(".dltracker-history-chip").classList.contains(expectedClass), true);
-    assert.match(host.querySelector(".dltracker-compact-prices").textContent, /当前 1,540円/, "颜色读取官网价，来源标签仍允许延迟");
+    assert.doesNotMatch(host.querySelector(".dltracker-compact-prices").textContent, /当前|1,540円/);
+    assert.equal(native.textContent, "1,540 JPY");
+    assert.match(host.querySelector(".dltracker-history-chip").textContent, /史低 1,408円/);
   }
   const staleOnly = api.createCompactPriceTags({ ...record, currentPrice: 1408 });
   assert.equal(staleOnly.querySelector(".dltracker-history-chip").classList.contains("dltracker-chip-hot"), false, "只有历史来源旧现价时不标橙");
@@ -376,7 +378,9 @@ test("价格标签放回原生价格列，优惠券与活动位于独立下方�
     assert.equal(owner.nativePrice.children[0], originalPrice);
     assert.equal(originalAction.parentElement, owner);
     assert.equal(selection.parentElement, owner);
-    assert.match(owner.nativePrice.textContent, /当前 891円/);
+    assert.doesNotMatch(owner.nativePrice.textContent, /当前/);
+    assert.equal(owner.nativePrice.textContent.match(/891/g)?.length, 1);
+    assert.equal(owner.nativePrice.querySelector(".dltracker-compact-prices").children.length, 2);
     assert.match(owner.nativePrice.textContent, /史低 198円/);
     assert.match(owner.nativePrice.textContent, /90OFF/);
     assert.match(owner.nativePrice.textContent, /查看价格趋势/);
