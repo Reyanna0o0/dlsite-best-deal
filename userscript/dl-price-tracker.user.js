@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DLsite 最优买法 + 史低
 // @namespace    https://github.com/jiangdaolia/dlsite-best-deal
-// @version      0.7.7
+// @version      0.7.8
 // @description  在 DLsite 官网价格旁补充同语言史低和价格趋势，比较语言版本，并按官方优惠券和合购活动提供分单建议
 // @author       Syoius & Cassandra-fox; coupon insights maintained by jiangdaolia; purchasing improvements by Reyanna0o0
 // @license      MIT
@@ -33,7 +33,7 @@
   // derived from Cassandra-fox/dlTracker. See README and LICENSE for details.
 
   const APP_NAME = "DL Price Tracker";
-  const APP_VERSION = "0.7.7";
+  const APP_VERSION = "0.7.8";
   const saleHistoryRequests = new Map();
   const SALE_HISTORY_NOT_FOUND_TTL_MS = 10 * 60 * 1000;
 
@@ -117,6 +117,11 @@
   const MAX_PRODUCT_METADATA_BATCH = 100;
   const MAX_PRODUCT_METADATA_ENTRIES = 2000;
   const RELEASE_NOTES = {
+    "0.7.8": [
+      "百分比券逐件计算优惠后再合计，分单建议显示每件减额或分摊价",
+      "满 3 部翻译作品 30% 券可与不享券的作品同单。价格相同时优先少分单",
+      "勾选整车时核对官网试算，金额冲突时暂停比较分单节省额。修复连续重算时旧报价干扰刷新",
+    ],
     "0.7.7": [
       "保留 DLsite 官网现价，移除重复的当前价框，继续显示同语言史低、历史折扣和价格趋势",
       "购物车与稍后再买按实际商品补齐合购编号，核对活动时间，分单时按作品名提示规则缺失",
